@@ -409,6 +409,7 @@ class AssetReportService
         return DB::table('depreciation_run_lines as line')
             ->join('depreciation_runs as run', 'run.id', '=', 'line.depreciation_run_id')
             ->join('accounting_periods as period', 'period.id', '=', 'line.accounting_period_id')
+            ->leftJoin('journal_entries as je', 'je.id', '=', 'run.journal_entry_id')
             ->where('line.active_key', DepreciationRunLine::ACTIVE)
             ->where('run.status', DepreciationRunStatus::Posted->value)
             ->whereIn('run.branch_id', $branchIds);
@@ -423,7 +424,7 @@ class AssetReportService
     private function postedTotals(array $branchIds, ?CarbonImmutable $asOf): array
     {
         return $this->postedLines($branchIds)
-            ->when($asOf, fn ($query) => $query->whereDate('period.end_date', '<=', $asOf->toDateString()))
+            ->when($asOf, fn ($query) => $query->whereDate(DB::raw('COALESCE(je.transaction_date, period.end_date)'), '<=', $asOf->toDateString()))
             ->groupBy('line.fixed_asset_id')->selectRaw('line.fixed_asset_id, SUM(line.depreciation_amount) as posted')
             ->pluck('posted', 'fixed_asset_id')
             // MySQL returns the exact DECIMAL; SQLite returns a float, from which the 4-decimal value is restored.

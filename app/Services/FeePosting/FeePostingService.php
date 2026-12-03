@@ -38,15 +38,15 @@ class FeePostingService
     ) {}
 
     /** Post one paid FRC payment (cash or accrual basis). */
-    public function postPayment(FrcPayment $payment, User $actor): FrcFeePosting
+    public function postPayment(FrcPayment $payment, User $actor, ?string $repostEffectiveDate = null): FrcFeePosting
     {
         $this->assertCanPost($actor);
 
         try {
-            return DB::transaction(function () use ($payment, $actor): FrcFeePosting {
+            return DB::transaction(function () use ($payment, $actor, $repostEffectiveDate): FrcFeePosting {
                 $payment = FrcPayment::query()->lockForUpdate()->findOrFail($payment->id);
                 $this->assertBranch($actor, $payment->branch);
-                $plan = $this->eligibility->forPayment($payment, $actor);
+                $plan = $this->eligibility->forPayment($payment, $actor, $repostEffectiveDate);
                 $this->assertEligible($plan);
 
                 $journal = $this->createJournal($plan, $actor, 'frc_payment', (string) $payment->id);
@@ -58,6 +58,9 @@ class FeePostingService
                 $this->audit->log('fee_posting.payment_posted', $posting, [
                     'branch_id' => $payment->branch_id, 'frc_payment_id' => $payment->frc_payment_id, 'basis' => $plan->basis,
                     'amount' => $plan->amount, 'journal_entry_id' => $journal->id, 'voucher_number' => $journal->voucher_number, 'source_key' => $plan->sourceKey,
+                    'source_payment_date' => $payment->payment_date?->toDateString(),
+                    'effective_accounting_date' => $plan->date,
+                    'repost_effective_date_applied' => $repostEffectiveDate !== null && $repostEffectiveDate !== '',
                 ]);
 
                 return $posting->setRelation('journalEntry', $journal);
@@ -103,14 +106,28 @@ class FeePostingService
      * @param  list<int>  $ids
      * @return array<int, array{status: string, message: string}>
      */
-    public function postBatch(string $kind, array $ids, User $actor): array
+    public function postBatch(string $kind, array $ids, User $actor, ?string $repostEffectiveDate = null): array
     {
         $this->assertCanPost($actor);
+        $uniqueIds = array_values(array_unique(array_map('intval', $ids)));
+        $normalizedRepostDate = ($repostEffectiveDate !== null && $repostEffectiveDate !== '') ? $repostEffectiveDate : null;
+
+        if ($kind === 'payment' && $normalizedRepostDate !== null) {
+            $selectedPayments = FrcPayment::query()->whereKey($uniqueIds)->get();
+            foreach ($selectedPayments as $selectedPayment) {
+                if (! $this->eligibility->hasReversedPosting($selectedPayment)) {
+                    throw ValidationException::withMessages([
+                        'repost_effective_date' => 'A repost effective date cannot be applied when the selection includes first-time payments. Post previously reversed payments separately from first-time payments.',
+                    ]);
+                }
+            }
+        }
+
         $results = [];
-        foreach (array_values(array_unique(array_map('intval', $ids))) as $id) {
+        foreach ($uniqueIds as $id) {
             try {
                 $posting = $kind === 'payment'
-                    ? $this->postPayment(FrcPayment::query()->findOrFail($id), $actor)
+                    ? $this->postPayment(FrcPayment::query()->findOrFail($id), $actor, $normalizedRepostDate)
                     : $this->recogniseEnrollment(FrcEnrollment::query()->findOrFail($id), $actor);
                 $results[$id] = ['status' => 'posted', 'message' => 'Posted as '.$posting->journalEntry->voucher_number.'.'];
             } catch (ValidationException $exception) {
@@ -127,6 +144,7 @@ class FeePostingService
         $this->audit->log('fee_posting.batch', null, [
             'kind' => $kind, 'requested' => count($results), 'posted' => count($results) - count($skipped), 'skipped' => count($skipped),
             'skipped_reasons' => array_map(fn (array $result): string => $result['message'], $skipped),
+            'repost_effective_date' => $normalizedRepostDate,
         ]);
 
         return $results;

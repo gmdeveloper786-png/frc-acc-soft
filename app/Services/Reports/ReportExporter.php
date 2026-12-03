@@ -130,28 +130,48 @@ class ReportExporter
     {
         $pdf = new SimplePdfDocument;
         $widths = $this->columnWidths($table, $pdf->usableWidth());
-        $wrapRows = (bool) ($table->pdfOptions['wrap_rows'] ?? false);
-        $lineHeight = (float) ($table->pdfOptions['line_height'] ?? 10);
+        $wrapRows = (bool) ($table->pdfOptions['wrap_rows'] ?? true);
+        $lineHeight = (float) ($table->pdfOptions['line_height'] ?? 11);
         $cellPadding = (float) ($table->pdfOptions['cell_padding'] ?? 4);
         $header = function () use ($pdf, $table, $widths, $wrapRows, $lineHeight, $cellPadding): void {
             foreach ($this->headerLines($table) as $index => $line) {
-                $pdf->text($pdf->fit($line, $pdf->usableWidth(), $index < 2 ? 11 : 8, $index < 2), 0, $index < 2 ? 11 : 8, $index < 2);
-                $pdf->moveDown($index < 2 ? 15 : 11);
+                if (str_starts_with($line, 'Note: ')) {
+                    $pdf->moveDown(4);
+                    foreach ($pdf->wrap($line, $pdf->usableWidth(), 7.5, false) as $noteLine) {
+                        $pdf->text($noteLine, 0, 7.5, false);
+                        $pdf->moveDown(10);
+                    }
+
+                    continue;
+                }
+                $size = $index < 2 ? ($index === 0 ? 11 : 13) : 8;
+                $bold = $index < 2;
+                $pdf->text($pdf->fit($line, $pdf->usableWidth(), $size, $bold), 0, $size, $bold);
+                $pdf->moveDown($index < 2 ? 16 : 11);
             }
-            $pdf->moveDown(4);
+            $pdf->moveDown(8);
+            $pdf->rule(0, 0.75);
             $this->pdfRow($pdf, $table, $widths, array_column($table->columns, 'label', 'key'), true, true, $wrapRows, $lineHeight, $cellPadding);
-            $pdf->rule($wrapRows ? $cellPadding + 5 : 3);
+            $pdf->rule(0, 0.75);
         };
         $header();
         foreach ($table->rows as $row) {
-            $rowHeight = $this->pdfRowHeight($pdf, $table, $widths, $row, isset($row['_style']), $wrapRows, $lineHeight, $cellPadding);
+            $isTotal = isset($row['_style']) && $row['_style'] === 'total';
+            $rowHeight = $this->pdfRowHeight($pdf, $table, $widths, $row, $isTotal, $wrapRows, $lineHeight, $cellPadding);
             if ($pdf->needsBreak($rowHeight)) {
                 $pdf->addPage();
                 $header();
             }
-            $this->pdfRow($pdf, $table, $widths, $row, isset($row['_style']), false, $wrapRows, $lineHeight, $cellPadding);
-            if ($wrapRows) {
-                $pdf->rule($cellPadding + 5);
+            if ($isTotal) {
+                $pdf->rule(0, 0.5);
+            }
+            $this->pdfRow($pdf, $table, $widths, $row, $isTotal, false, $wrapRows, $lineHeight, $cellPadding);
+            if ($isTotal) {
+                $pdf->rule(0, 0.75);
+                $pdf->rule(-2.5, 0.5);
+                $pdf->moveDown(4);
+            } elseif ($wrapRows) {
+                $pdf->rule(0, 0.3);
             }
         }
 
@@ -164,59 +184,62 @@ class ReportExporter
      */
     private function pdfRow(SimplePdfDocument $pdf, ReportTable $table, array $widths, array $row, bool $bold, bool $isHeader, bool $wrapRows, float $lineHeight, float $cellPadding): void
     {
-        $cells = $this->pdfCells($pdf, $table, $widths, $row, $bold, $isHeader, $wrapRows);
-        $height = $this->pdfCellsHeight($cells, $wrapRows, $lineHeight, $cellPadding);
+        $cells = $this->pdfCells($pdf, $table, $widths, $row, $bold, $isHeader, $wrapRows, $cellPadding);
+        $maxLines = max(array_map('count', $cells));
+        $fontSize = $isHeader ? 8.5 : 8.0;
+
+        $pdf->moveDown($cellPadding + 6.0);
+
         $x = 0;
         foreach ($table->columns as $index => $column) {
             $numeric = in_array($column['type'] ?? 'text', self::NUMERIC_TYPES, true);
             $indent = $isHeader ? 0 : $this->indent($column, $table, $row) * 8;
             foreach ($cells[$index] as $lineIndex => $text) {
-                $numeric
-                    ? $pdf->text($text, 0, 8, $bold, $x + $widths[$index] - $cellPadding)
-                    : $pdf->text($text, $x + $indent, 8, $bold);
-                if ($lineIndex < count($cells[$index]) - 1) {
+                if ($lineIndex > 0) {
                     $pdf->moveDown($lineHeight);
                 }
+                $numeric
+                    ? $pdf->text($text, 0, $fontSize, $bold, $x + $widths[$index] - $cellPadding)
+                    : $pdf->text($text, $x + $indent + $cellPadding, $fontSize, $bold);
             }
-            for ($lineIndex = count($cells[$index]) - 1; $lineIndex > 0; $lineIndex--) {
-                $pdf->moveDown(-$lineHeight);
+            if (count($cells[$index]) > 1) {
+                $pdf->moveDown(-$lineHeight * (count($cells[$index]) - 1));
             }
             $x += $widths[$index];
         }
-        $pdf->moveDown($height);
+
+        $pdf->moveDown(($maxLines - 1) * $lineHeight + 2.0 + $cellPadding);
     }
 
     /** @param list<float> $widths @param array<string, mixed> $row */
     private function pdfRowHeight(SimplePdfDocument $pdf, ReportTable $table, array $widths, array $row, bool $bold, bool $wrapRows, float $lineHeight, float $cellPadding): float
     {
-        return $this->pdfCellsHeight($this->pdfCells($pdf, $table, $widths, $row, $bold, false, $wrapRows), $wrapRows, $lineHeight, $cellPadding);
-    }
-
-    /** @param list<float> $widths @param array<string, mixed> $row @return list<list<string>> */
-    private function pdfCells(SimplePdfDocument $pdf, ReportTable $table, array $widths, array $row, bool $bold, bool $isHeader, bool $wrapRows): array
-    {
-        return array_map(function (array $column, int $index) use ($pdf, $table, $widths, $row, $bold, $isHeader, $wrapRows): array {
-            $value = $row[$column['key']] ?? '';
-            if (! $isHeader && $this->isNumeric($column, $row)) {
-                $value = $this->display($column['type'], (string) $value);
-            }
-            $indent = $isHeader ? 0 : $this->indent($column, $table, $row) * 8;
-            $width = $widths[$index] - 8 - $indent;
-
-            return $wrapRows && ! in_array($column['type'] ?? 'text', self::NUMERIC_TYPES, true)
-                ? $pdf->wrap((string) $value, $width, 8, $bold)
-                : [$pdf->fit((string) $value, $width, 8, $bold)];
-        }, $table->columns, array_keys($table->columns));
+        return $this->pdfCellsHeight($this->pdfCells($pdf, $table, $widths, $row, $bold, false, $wrapRows, $cellPadding), $wrapRows, $lineHeight, $cellPadding);
     }
 
     /** @param list<list<string>> $cells */
     private function pdfCellsHeight(array $cells, bool $wrapRows, float $lineHeight, float $cellPadding): float
     {
-        if (! $wrapRows) {
-            return 12;
-        }
+        $maxLines = max(array_map('count', $cells));
 
-        return max(array_map('count', $cells)) * $lineHeight + $cellPadding * 2;
+        return 2 * $cellPadding + 8.0 + ($maxLines - 1) * $lineHeight;
+    }
+
+    /** @param list<float> $widths @param array<string, mixed> $row @return list<list<string>> */
+    private function pdfCells(SimplePdfDocument $pdf, ReportTable $table, array $widths, array $row, bool $bold, bool $isHeader, bool $wrapRows, float $cellPadding = 4): array
+    {
+        return array_map(function (array $column, int $index) use ($pdf, $table, $widths, $row, $bold, $isHeader, $wrapRows, $cellPadding): array {
+            $value = $row[$column['key']] ?? '';
+            if (! $isHeader && $this->isNumeric($column, $row)) {
+                $value = $this->display($column['type'], (string) $value);
+            }
+            $indent = $isHeader ? 0 : $this->indent($column, $table, $row) * 8;
+            $width = $widths[$index] - $cellPadding * 2 - $indent;
+
+            return $wrapRows && ! in_array($column['type'] ?? 'text', self::NUMERIC_TYPES, true)
+                ? $pdf->wrap((string) $value, $width, $isHeader ? 8.5 : 8.0, $bold)
+                : [$pdf->fit((string) $value, $width, $isHeader ? 8.5 : 8.0, $bold)];
+        }, $table->columns, array_keys($table->columns));
     }
 
     /** @return list<float> */
@@ -233,7 +256,7 @@ class ReportExporter
             return in_array($column['type'] ?? 'text', self::NUMERIC_TYPES, true) ? 1.4 : 2.0;
         }, $table->columns);
 
-        $weights[0] = max($weights[0], 2.2);
+        $weights[0] = max($weights[0], 2.8);
         $total = array_sum($weights);
 
         return array_map(fn (float $weight): float => $usable * $weight / $total, $weights);

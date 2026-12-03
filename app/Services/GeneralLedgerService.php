@@ -23,7 +23,7 @@ class GeneralLedgerService
 
         $openingLines = (clone $base)->whereHas('journalEntry', fn ($query) => $query->whereDate('transaction_date', '<', $from))->get();
         $opening = $this->signedTotal($openingLines, $account);
-        $lines = $base->whereHas('journalEntry', fn ($query) => $query->whereBetween('transaction_date', [$from, $to]))
+        $lines = $base->whereHas('journalEntry', fn ($query) => $query->whereDate('transaction_date', '>=', $from)->whereDate('transaction_date', '<=', $to))
             ->get()->sortBy(fn (JournalLine $line): string => $line->journalEntry->transaction_date->format('Y-m-d').'-'.str_pad((string) $line->journal_entry_id, 20, '0', STR_PAD_LEFT).'-'.str_pad((string) $line->line_number, 5, '0', STR_PAD_LEFT))->values();
 
         $running = $opening;

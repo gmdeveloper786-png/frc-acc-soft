@@ -28,6 +28,7 @@
             <td class="text-end font-monospace">{{ $movement->quantity }} {{ $movement->item->unit_of_measure }}</td>
             <td>
                 {{ $movement->issued_to ?: '—' }}
+                @if($movement->issue_movement_id)<span class="table-subtext">Return for Issue #{{ $movement->issue_movement_id }}</span>@endif
                 @if($movement->reference)<span class="table-subtext">Ref {{ $movement->reference }}</span>@endif
                 @if($movement->purchaseOrder)<span class="table-subtext">PO {{ $movement->purchaseOrder->po_number }}</span>@endif
                 @if($movement->notes)<span class="table-subtext">{{ \Illuminate\Support\Str::limit($movement->notes, 80) }}</span>@endif

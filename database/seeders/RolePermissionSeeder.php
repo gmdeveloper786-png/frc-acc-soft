@@ -139,7 +139,7 @@ class RolePermissionSeeder extends Seeder
         $statementReaders = ['financial_statements.view'];
         $exporters = ['financial_statements.export', 'asset_reports.export', 'inventory_reports.export', 'budget_reports.export'];
         $milestoneEight = [
-            SystemRole::Accountant->value => [...$statementReaders, ...$exporters, 'cash_flow.manage_classification', 'payroll_reports.export'],
+            SystemRole::Accountant->value => [...$statementReaders, ...$exporters, 'payroll_reports.export'],
             SystemRole::Approver->value => $statementReaders,
             SystemRole::Director->value => [...$statementReaders, ...$exporters, 'payroll_reports.export'],
             SystemRole::Management->value => [...$statementReaders, ...$exporters],

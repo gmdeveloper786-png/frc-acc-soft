@@ -16,7 +16,7 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
  */
 class PayrollReportController extends Controller
 {
-    private const FILTERS = ['branch_id', 'period_id', 'status', 'run_id', 'employee_id', 'import_id'];
+    private const FILTERS = ['branch_id', 'period_id', 'status', 'run_id', 'employee_id', 'import_id', 'as_of'];
 
     public function index(Request $request, PayrollReportService $reports): View
     {
@@ -24,7 +24,10 @@ class PayrollReportController extends Controller
 
         return view('reports.payroll.index', [
             'reports' => collect(PayrollReportService::REPORTS)->map(fn (string $title, string $key): array => [
-                'key' => $key, 'title' => $title, 'available' => $reports->canOpen($user, $key), 'amountOnly' => in_array($key, PayrollReportService::AMOUNT_ONLY, true),
+                'key' => $key,
+                'title' => $title,
+                'available' => $reports->canOpen($user, $key),
+                'amountOnly' => in_array($key, PayrollReportService::AMOUNT_ONLY, true),
             ])->values(),
             'sensitive' => $reports->canViewSensitive($user),
         ]);
@@ -46,8 +49,13 @@ class PayrollReportController extends Controller
     private function filters(Request $request): array
     {
         $request->validate([
-            'branch_id' => ['nullable', 'string', 'max:20'], 'period_id' => ['nullable', 'integer'], 'status' => ['nullable', 'string', 'max:20'],
-            'run_id' => ['nullable', 'integer'], 'employee_id' => ['nullable', 'integer'], 'import_id' => ['nullable', 'integer'],
+            'branch_id' => ['nullable', 'string', 'max:20'],
+            'period_id' => ['nullable', 'integer'],
+            'status' => ['nullable', 'string', 'max:20'],
+            'run_id' => ['nullable', 'integer'],
+            'employee_id' => ['nullable', 'integer'],
+            'import_id' => ['nullable', 'integer'],
+            'as_of' => ['nullable', 'date_format:Y-m-d'],
         ]);
 
         return $request->only(self::FILTERS);

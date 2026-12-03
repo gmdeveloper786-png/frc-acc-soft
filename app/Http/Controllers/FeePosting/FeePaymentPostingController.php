@@ -42,10 +42,11 @@ class FeePaymentPostingController extends Controller
     public function post(PostFeeRecordsRequest $request, FeePostingService $service, BranchAccess $access): RedirectResponse
     {
         $ids = array_map('intval', $request->validated('ids'));
+        $repostEffectiveDate = $request->validated('repost_effective_date');
         foreach (FrcPayment::query()->with('branch')->whereKey($ids)->get() as $payment) {
             abort_unless($payment->branch ? $access->canAccess($request->user(), $payment->branch) : $request->user()->can('branches.view_all'), 403);
         }
-        $results = $service->postBatch('payment', $ids, $request->user());
+        $results = $service->postBatch('payment', $ids, $request->user(), $repostEffectiveDate);
         $posted = count(array_filter($results, fn (array $result): bool => $result['status'] === 'posted'));
 
         return back()->with('status', "{$posted} of ".count($results).' selected payment(s) posted.')->with('posting_results', $results);

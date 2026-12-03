@@ -1,6 +1,7 @@
 <?php
 
 use App\Enums\DepreciationRunStatus;
+use App\Enums\FixedAssetStatus;
 use App\Enums\SystemRole;
 use App\Models\Account;
 use App\Models\AccountingPeriod;
@@ -362,4 +363,135 @@ test('no report or export creates a journal, a run or changes an asset', functio
 
     expect([JournalEntry::query()->count(), DepreciationRun::query()->count(), DepreciationRunLine::query()->count(), FixedAsset::query()->max('updated_at')])->toBe($before)
         ->and(JournalEntry::query()->count())->toBe(1);
+});
+
+test('missed-period report positive verification: identifies skipped month, computes straight-line amount, ignores ineligible/fully depreciated assets, and posts zero journals', function () {
+    // 1. Create a branch-specific active asset eligible from January 2026
+    $eligible = assetreportAsset($this, [
+        'name' => 'Eligible Ultrasound Scanner',
+        'acquisition_date' => '2026-01-01',
+        'in_service_date' => '2026-01-01',
+        'acquisition_cost' => '24000.0000',
+        'residual_value' => '0.0000',
+        'useful_life_months' => 24, // 1,000.00 / month
+        'opening_accumulated_depreciation' => '0.0000',
+    ]);
+
+    // 2. Ineligible asset 1: Draft status
+    $draft = FixedAsset::factory()->create([
+        'branch_id' => $this->branch->id,
+        'category_id' => $this->category->id,
+        'status' => FixedAssetStatus::Draft,
+        'acquisition_date' => '2026-01-01',
+        'in_service_date' => '2026-01-01',
+        'acquisition_cost' => '10000.0000',
+        'useful_life_months' => 12,
+    ]);
+
+    // 3. Ineligible asset 2: Retired status
+    $retired = assetreportAsset($this, [
+        'name' => 'Retired Wheelchair',
+        'acquisition_date' => '2026-01-01',
+        'in_service_date' => '2026-01-01',
+        'acquisition_cost' => '10000.0000',
+        'useful_life_months' => 12,
+    ]);
+    app(FixedAssetService::class)->retire($retired, 'Damaged beyond repair', $this->maker);
+
+    // 4. Ineligible asset 3: Fully depreciated
+    $fullyDepreciated = assetreportAsset($this, [
+        'name' => 'Old Examination Couch',
+        'acquisition_date' => '2025-01-01',
+        'in_service_date' => '2025-01-01',
+        'acquisition_cost' => '5000.0000',
+        'useful_life_months' => 12,
+        'opening_accumulated_depreciation' => '5000.0000',
+    ]);
+    $fullyDepreciated->update(['status' => FixedAssetStatus::FullyDepreciated]);
+
+    // 5. Ineligible asset 4: Future in-service date (March 2026)
+    $future = assetreportAsset($this, [
+        'name' => 'Future Dialysis Unit',
+        'acquisition_date' => '2026-03-01',
+        'in_service_date' => '2026-03-01',
+        'acquisition_cost' => '60000.0000',
+        'useful_life_months' => 60,
+    ]);
+
+    // Ensure January 2026 period exists
+    assetreportPeriod($this, 1);
+
+    // Snapshot counts before posting February run
+    // Post February 2026 run only (skipping January 2026)
+    assetreportPostedRun($this, 2);
+
+    $journalCountBeforeReport = JournalEntry::query()->count();
+    $runCountBeforeReport = DepreciationRun::query()->count();
+    $lineCountBeforeReport = DepreciationRunLine::query()->count();
+
+    // Generate missed-periods report
+    $report = assetreportBuild('missed-periods', $this->maker);
+
+    // Verify 1: The missed month and eligible asset are reported
+    $missedCodes = collect($report->rows)->pluck('asset_code')->all();
+    expect($missedCodes)->toContain($eligible->asset_code);
+
+    $eligibleRow = collect($report->rows)->firstWhere('asset_code', $eligible->asset_code);
+    expect($eligibleRow)->not->toBeNull()
+        ->and($eligibleRow['period'])->toBe('January 2026')
+        // Verify 2: Expected depreciation amount is calculated according to straight-line/full-month convention
+        // 24,000 / 24 months = 1,000.0000
+        ->and($eligibleRow['amount'])->toBe('1000.0000')
+        ->and($eligibleRow['latest_posted'])->toBe('28 Feb 2026');
+
+    // Verify 3: Ineligible assets (Draft, Retired, FullyDepreciated, Future in-service) do NOT generate exceptions
+    expect($missedCodes)->not->toContain($draft->asset_code)
+        ->and($missedCodes)->not->toContain($retired->asset_code)
+        ->and($missedCodes)->not->toContain($fullyDepreciated->asset_code)
+        ->and($missedCodes)->not->toContain($future->asset_code);
+
+    // Verify 4: Browser view renders correctly with review alert and exact figures
+    $this->get(route('reports.assets.missed-periods'))->assertOk()
+        ->assertSee('For review — no catch-up policy is approved')
+        ->assertSee($eligible->asset_code)
+        ->assertSee('1,000.00')
+        ->assertDontSee($retired->asset_code)
+        ->assertDontSee($draft->asset_code)
+        ->assertDontSee($fullyDepreciated->asset_code);
+
+    // Verify 5: Pure read-only — zero journals, runs, or lines created
+    expect(JournalEntry::query()->count())->toBe($journalCountBeforeReport)
+        ->and(DepreciationRun::query()->count())->toBe($runCountBeforeReport)
+        ->and(DepreciationRunLine::query()->count())->toBe($lineCountBeforeReport);
+});
+
+test('fixed asset category summary pdf export wraps long category names and explanatory notes without clipping', function () {
+    // Synthetic scenario matching browser UAT:
+    // Category: FUR-UAT-01 — DEMO UAT Furniture & Fixtures
+    // Cost: 60,000.00, Accum dep: 1,000.00, Net book value: 59,000.00
+    $cat = assetreportCategory('FUR-UAT-01', 'DEMO UAT Furniture & Fixtures');
+    $asset = assetreportAsset($this, [
+        'name' => 'DEMO UAT Office Furniture Set',
+        'category_id' => $cat->id,
+        'acquisition_date' => '2026-11-05',
+        'in_service_date' => '2026-11-05',
+        'acquisition_cost' => '60000.0000',
+        'useful_life_months' => 60,
+    ]);
+    assetreportPeriod($this, 11);
+    assetreportPostedRun($this, 11);
+
+    $query = ['branch_id' => 'all', 'as_of' => '2026-11-30'];
+    $pdf = $this->actingAs($this->admin)->get(route('reports.assets.category-summary.export', ['format' => 'pdf'] + $query))->assertOk()->streamedContent();
+
+    expect(str_starts_with($pdf, '%PDF-1.4'))->toBeTrue()
+        ->and($pdf)->toContain('(Asset Category Summary)')
+        ->and($pdf)->toContain('(FUR-UAT-01 / DEMO UAT Furniture & Fixtures)')
+        ->and($pdf)->toContain('(60,000.00)')
+        ->and($pdf)->toContain('(1,000.00)')
+        ->and($pdf)->toContain('(59,000.00)')
+        // Explanatory note is wrapped across lines, never truncated with ellipses
+        ->and($pdf)->toContain('(Note: Accumulated depreciation is opening accumulated depreciation')
+        ->and($pdf)->toContain('(cost is shown for information: this report creates no journal.)')
+        ->and($pdf)->not->toMatch('/\(-?[\d,.]+\.\.\.\)/');
 });

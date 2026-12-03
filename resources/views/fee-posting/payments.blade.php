@@ -26,9 +26,10 @@
         <tbody>
         @forelse($records as $payment)
             @php($plan = $plans[$payment->id])
+            @php($repostInfo = $repost['by_payment'][$payment->id] ?? ['is_reversed' => false, 'latest_reversal_date' => null])
             <tr>
                 <td>@if($plan->eligible() && $canPost)<input class="form-check-input" type="checkbox" name="ids[]" value="{{ $payment->id }}" aria-label="Select payment {{ $payment->receipt_number }}">@endif</td>
-                <td>{{ $payment->payment_date?->format('d M Y') }}</td>
+                <td>{{ $payment->payment_date?->format('d M Y') }}@if($repostInfo['is_reversed'])<div class="small text-warning-emphasis">Previously reversed @if($repostInfo['latest_reversal_date'])(rev: {{ $repostInfo['latest_reversal_date'] }})@endif</div>@endif</td>
                 <td>{{ $payment->receipt_number ?? '—' }}<div class="text-muted small">FRC #{{ $payment->frc_payment_id }}</div></td>
                 <td>{{ $payment->branch?->name ?? 'Unmapped' }}</td>
                 <td>{{ $payment->service?->name ?? 'Unmapped' }}</td>
@@ -54,6 +55,33 @@
     </table></div>
     {{ $records->links() }}
     @if($canPost && $totals['eligible_count'] > 0)
+        @if($repost['has_eligible_reversed'])
+            <div class="border rounded p-3 mb-3 bg-light">
+                <div class="row g-2 align-items-end">
+                    <div class="col-md-4">
+                        <label class="form-label fw-semibold" for="repost_effective_date">Repost Effective Date</label>
+                        <input
+                            id="repost_effective_date"
+                            class="form-control @error('repost_effective_date') is-invalid @enderror"
+                            type="date"
+                            name="repost_effective_date"
+                            value="{{ old('repost_effective_date', $repost['default_date']) }}"
+                            @if($repost['min_date']) min="{{ $repost['min_date'] }}" @endif
+                            max="{{ $repost['max_date'] }}"
+                        >
+                        @error('repost_effective_date')<div class="invalid-feedback">{{ $message }}</div>@enderror
+                    </div>
+                    <div class="col-md-8">
+                        <div class="small text-muted">
+                            Sets the <strong>new accounting journal date</strong> when reposting previously reversed payment(s). The original FRC source payment date and historical journals remain unchanged. Must be on or after the latest reversal journal date ({{ $repost['min_date'] ?? 'N/A' }}), not in the future, and within an open accounting period.
+                            @if($repost['has_eligible_first_time'])
+                                <div class="text-warning-emphasis mt-1"><strong>Mixed selection control:</strong> Clear this date when posting first-time payments, or post previously reversed payments separately from first-time payments.</div>
+                            @endif
+                        </div>
+                    </div>
+                </div>
+            </div>
+        @endif
         <button class="btn btn-primary" data-confirm="Post the selected payments? Each creates its own Fee Receipt (FR) journal. Posted journals can only be corrected by reversal.">Post selected payments</button>
     @endif
 </div></div>

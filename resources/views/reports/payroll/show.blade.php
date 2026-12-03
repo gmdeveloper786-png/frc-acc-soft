@@ -15,7 +15,12 @@
 <div class="surface-card mb-4"><form class="row g-3" method="GET" action="{{ route('payroll-reports.show', $report) }}">
     @foreach($filters as $filter)
         <div class="col-md-3"><label class="form-label" for="filter_{{ $filter['name'] }}">{{ $filter['label'] }}</label>
-            <select class="form-select" id="filter_{{ $filter['name'] }}" name="{{ $filter['name'] }}">@foreach($filter['options'] as $value => $optionLabel)<option value="{{ $value }}" @selected((string) $value === $filter['value'])>{{ $optionLabel }}</option>@endforeach</select></div>
+            @if(($filter['type'] ?? 'select') === 'date')
+                <input class="form-control" type="date" id="filter_{{ $filter['name'] }}" name="{{ $filter['name'] }}" value="{{ $filter['value'] }}">
+            @else
+                <select class="form-select" id="filter_{{ $filter['name'] }}" name="{{ $filter['name'] }}">@foreach($filter['options'] as $value => $optionLabel)<option value="{{ $value }}" @selected((string) $value === $filter['value'])>{{ $optionLabel }}</option>@endforeach</select>
+            @endif
+        </div>
     @endforeach
     <div class="col-12"><button class="btn btn-primary">Generate report</button></div>
 </form></div>

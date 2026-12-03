@@ -43,7 +43,7 @@ final class OperationalReport
         $note = trim(($this->note ?? '').' '.implode(' ', $this->warnings));
         $rows = [...$this->rows, ...$this->totals];
         if ($format !== 'pdf' || $this->pdfLayout === []) {
-            return new ReportTable($this->title, $this->columns, $rows, $this->meta, $note !== '' ? $note : null);
+            return new ReportTable($this->title, $this->columns, $rows, $this->meta, $note !== '' ? $note : null, ['wrap_rows' => true]);
         }
 
         $types = array_column($this->columns, 'type', 'key');
@@ -74,6 +74,6 @@ final class OperationalReport
             return $line;
         }, $rows);
 
-        return new ReportTable($this->title, $columns, $condensed, [...$this->meta, 'Layout' => 'Condensed for PDF; the CSV and Excel exports carry every column'], $note !== '' ? $note : null);
+        return new ReportTable($this->title, $columns, $condensed, [...$this->meta, 'Layout' => 'Condensed for PDF; the CSV and Excel exports carry every column'], $note !== '' ? $note : null, ['wrap_rows' => true]);
     }
 }

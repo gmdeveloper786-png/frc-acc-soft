@@ -40,6 +40,7 @@ Route::prefix('payroll')->group(function (): void {
     Route::delete('/runs/{payrollRun}/lines/{line}', [PayrollRunController::class, 'removeLine'])->middleware('permission:payroll.manage')->name('payroll-runs.lines.destroy');
     Route::post('/runs/{payrollRun}/validate', [PayrollRunController::class, 'validateRun'])->middleware('permission:payroll.manage')->name('payroll-runs.validate');
     Route::post('/runs/{payrollRun}/revert', [PayrollRunController::class, 'revert'])->middleware('permission:payroll.manage')->name('payroll-runs.revert');
+    Route::post('/runs/{payrollRun}/reopen', [PayrollRunController::class, 'reopen'])->middleware('permission:payroll.manage|payroll.approve')->name('payroll-runs.reopen');
     Route::post('/runs/{payrollRun}/discard', [PayrollRunController::class, 'discard'])->middleware('permission:payroll.manage')->name('payroll-runs.discard');
     Route::post('/runs/{payrollRun}/submit', [PayrollRunController::class, 'submit'])->middleware('permission:payroll.submit')->name('payroll-runs.submit');
     Route::post('/runs/{payrollRun}/approve', [PayrollRunController::class, 'approve'])->middleware('permission:payroll.approve')->name('payroll-runs.approve');

@@ -68,6 +68,19 @@ class StaffAdvance extends Model
         return AccountingDecimal::string(AccountingDecimal::of($this->principal_amount)->minus($this->recoveredTotal()));
     }
 
+    /** Effective accounting date of the linked posted disbursement payment, if any. */
+    public function effectiveDisbursementDate(): ?string
+    {
+        if ($this->disbursement_transaction_id === null || ! $this->disbursement) {
+            return null;
+        }
+        if ($this->disbursement->status !== OperationalTransactionStatus::Posted) {
+            return null;
+        }
+
+        return ($this->disbursement->journalEntry?->transaction_date ?? $this->disbursement->transaction_date)?->toDateString();
+    }
+
     private function recoveredTotal(): BigDecimal
     {
         return $this->instalments->reduce(fn (BigDecimal $sum, StaffAdvanceInstalment $instalment): BigDecimal => $sum->plus(AccountingDecimal::of($instalment->recovered_amount)), BigDecimal::zero()->toScale(4));

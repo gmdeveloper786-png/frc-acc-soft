@@ -35,7 +35,12 @@ class CashFlowClassificationService
     /** Set the activity of a ledger, or clear it when the activity is null. */
     public function set(Account $account, ?CashFlowActivity $activity, User $actor): ?CashFlowClassification
     {
-        abort_unless($actor->is_active && $actor->can('cash_flow.manage_classification'), 403);
+        abort_unless(
+            $actor->is_active
+            && $actor->can('cash_flow.manage_classification')
+            && $actor->can('branches.view_all'),
+            403
+        );
 
         return DB::transaction(function () use ($account, $activity, $actor): ?CashFlowClassification {
             $account = Account::query()->lockForUpdate()->findOrFail($account->id);

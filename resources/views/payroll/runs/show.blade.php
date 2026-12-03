@@ -17,7 +17,10 @@
     $paymentBadges = ['posted' => 'success', 'rejected' => 'danger', 'reversed' => 'danger', 'draft' => 'neutral'];
 @endphp
 @include('payroll._policy-banner')
-@foreach(['status','approval','policy','mapping','accounting_period_id','reason','date','employee_id','amount','type','financial_account_id','transaction_date','lines'] as $field) @error($field)<div class="alert alert-danger">{{ $message }}</div>@enderror @endforeach
+@if($isBeforePostingCutoff && in_array($status, [\App\Enums\PayrollRunStatus::Draft, \App\Enums\PayrollRunStatus::Validated, \App\Enums\PayrollRunStatus::Submitted, \App\Enums\PayrollRunStatus::Approved], true))
+<div class="alert alert-info mb-3"><strong>Future-period payroll cutoff:</strong> Preparation, validation, and approval are allowed subject to final payroll review. GL posting opens on the effective accounting date (<strong>{{ $postingCutoffDate->format('d M Y') }}</strong>).</div>
+@endif
+@foreach(['status','approval','policy','cutoff','mapping','accounting_period_id','reason','date','employee_id','amount','type','financial_account_id','transaction_date','lines'] as $field) @error($field)<div class="alert alert-danger">{{ $message }}</div>@enderror @endforeach
 
 @if($sensitive)
 <div class="kpi-grid">
@@ -146,18 +149,27 @@
 
         @if($status === \App\Enums\PayrollRunStatus::Approved)
             @if($user->can('payroll.post') && $user->can('journals.post'))
-                @if($policyApproved)
+                @if($canPost)
                     <form method="POST" action="{{ route('payroll-runs.post',$run) }}" data-submit-once>@csrf<button class="btn btn-primary" data-confirm="Post the salary accrual to the General Ledger? This cannot be edited afterwards, only reversed.">Post accrual</button></form>
                 @else
-                    <span class="status-badge pending">Posting blocked — payroll policy not approved</span>
+                    <span class="status-badge pending">{{ $postingBlockedReason ?: 'Posting blocked' }}</span>
                 @endif
             @else
                 <span class="status-badge pending">Approved — awaiting posting by an authorized user</span>
             @endif
+            @if($canReopenApproved)
+                <button class="btn btn-outline-danger" type="button" data-bs-toggle="modal" data-bs-target="#reopenModal">Reopen for final review</button>
+            @endif
         @endif
 
         @if($status === \App\Enums\PayrollRunStatus::Posted)
-            @can('payroll.pay')<button class="btn btn-primary" type="button" data-bs-toggle="modal" data-bs-target="#payModal">Create salary payment</button>@endcan
+            @can('payroll.pay')
+                @if($canCreatePayment)
+                    <button class="btn btn-primary" type="button" data-bs-toggle="modal" data-bs-target="#payModal">Create salary payment</button>
+                @elseif($paymentUnavailableReason)
+                    <span class="status-badge pending" role="status">{{ $paymentUnavailableReason }}</span>
+                @endif
+            @endcan
             @can('payroll.post')<button class="btn btn-outline-danger" type="button" data-bs-toggle="modal" data-bs-target="#reverseModal">Reverse accrual</button>@endcan
         @endif
         @if($status === \App\Enums\PayrollRunStatus::Paid)<span class="status-badge success">Fully paid — posted payments equal the net amount</span>@endif
@@ -168,6 +180,9 @@
 @if($status->isPosted())
 <section class="surface-card mb-4">
     <div class="card-heading"><div><span class="section-kicker">Paid only through the payment workflow — debit Salary Payable, credit cash/bank</span><h2>Salary payments</h2></div><span class="status-badge neutral">{{ $run->payments->count() }} payments</span></div>
+    @if($paymentUnavailableReason)
+        <div class="alert alert-info mb-3" role="status">{{ $paymentUnavailableReason }}</div>
+    @endif
     <div class="table-responsive"><table class="table accounting-table"><thead><tr><th>Payment</th><th>Date</th><th>Type</th>@if($sensitive)<th>Paid from</th><th class="text-end">Amount</th>@endif<th>Status</th><th></th></tr></thead><tbody>
     @forelse($run->payments as $payment)
         <tr>
@@ -182,7 +197,7 @@
             <td>@can('payments.view')<a class="btn btn-sm btn-outline-primary" href="{{ route('transactions.show',$payment->operational_transaction_id) }}">Open in payments</a>@endcan</td>
         </tr>
     @empty
-        <tr><td colspan="{{ $sensitive ? 7 : 5 }}"><x-empty-state title="No salary payments yet" description="Create a salary payment; it then follows the normal submit, approval, disbursement and posting steps of the payment workflow." /></td></tr>
+        <tr><td colspan="{{ $sensitive ? 7 : 5 }}"><x-empty-state title="No salary payments yet" description="{{ $paymentUnavailableReason ?: 'Create a salary payment; it then follows the normal submit, approval, disbursement and posting steps of the payment workflow.' }}" /></td></tr>
     @endforelse
     </tbody></table></div>
 </section>
@@ -205,6 +220,14 @@
 </form></div></div>
 @endif
 
+@if($canReopenApproved)
+<div class="modal fade" id="reopenModal" tabindex="-1" aria-labelledby="reopenModalTitle" aria-hidden="true"><div class="modal-dialog"><form class="modal-content" method="POST" action="{{ route('payroll-runs.reopen',$run) }}" data-submit-once>@csrf
+    <div class="modal-header"><h2 class="modal-title fs-5" id="reopenModalTitle">Reopen payroll run #{{ $run->id }} for final review</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body"><p>Returns this approved, unposted run to Draft so lines can be updated. Validation and independent maker-checker approval will be required again before posting.</p><label class="form-label" for="reopenReason">Reason</label><textarea class="form-control" id="reopenReason" name="reason" rows="3" minlength="5" maxlength="2000" required></textarea></div>
+    <div class="modal-footer"><button type="button" class="btn btn-outline-primary" data-bs-dismiss="modal">Cancel</button><button class="btn btn-outline-danger">Reopen as draft</button></div>
+</form></div></div>
+@endif
+
 @if($canApprove)
 <div class="modal fade" id="approveModal" tabindex="-1" aria-labelledby="approveModalTitle" aria-hidden="true"><div class="modal-dialog"><form class="modal-content" method="POST" action="{{ route('payroll-runs.approve',$run) }}" data-submit-once>@csrf
     <div class="modal-header"><h2 class="modal-title fs-5" id="approveModalTitle">Approve payroll {{ $run->period->name }}</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
@@ -219,7 +242,7 @@
 @endif
 
 @if($status === \App\Enums\PayrollRunStatus::Posted)
-@can('payroll.pay')
+@if($canCreatePayment)
 <div class="modal fade" id="payModal" tabindex="-1" aria-labelledby="payModalTitle" aria-hidden="true"><div class="modal-dialog"><form class="modal-content" method="POST" action="{{ route('payroll-runs.pay',$run) }}" data-submit-once>@csrf
     <div class="modal-header"><h2 class="modal-title fs-5" id="payModalTitle">Create salary payment</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
     <div class="modal-body">
@@ -228,7 +251,7 @@
             <div class="col-md-6"><label class="form-label" for="payType">Payment type</label><select class="form-select" id="payType" name="type" required><option value="bank_payment" @selected(old('type')==='bank_payment')>Bank payment</option><option value="cash_payment" @selected(old('type')==='cash_payment')>Cash payment</option></select></div>
             <div class="col-md-6"><label class="form-label" for="payAccount">Paid from</label><select class="form-select" id="payAccount" name="financial_account_id" required><option value="">Select account</option>@foreach($financialAccounts as $account)<option value="{{ $account->id }}" data-type="{{ $account->type }}" @selected(old('financial_account_id')==$account->id)>{{ $account->name }} ({{ ucfirst($account->type) }})</option>@endforeach</select></div>
             <div class="col-md-6"><label class="form-label" for="payAmount">Amount</label><input class="form-control" id="payAmount" name="amount" inputmode="decimal" value="{{ old('amount', $sensitive ? $outstandingAmount : '') }}" required></div>
-            <div class="col-md-6"><label class="form-label" for="payDate">Payment date</label><input class="form-control" id="payDate" type="date" name="transaction_date" value="{{ old('transaction_date', today()->toDateString()) }}" required></div>
+            <div class="col-md-6"><label class="form-label" for="payDate">Payment date</label><input class="form-control" id="payDate" type="date" name="transaction_date" min="{{ $accrualEffectiveDate }}" max="{{ $effectiveTodayDate }}" value="{{ old('transaction_date', $effectiveTodayDate) }}" required></div>
             <div class="col-12"><label class="form-label" for="payReference">Reference (optional)</label><input class="form-control" id="payReference" name="reference_number" maxlength="100" value="{{ old('reference_number') }}"></div>
         </div>
         @if($sensitive)<p class="card-copy mt-3 mb-0">Unpaid net salary not yet covered by a payment: {{ number_format((float)$outstandingAmount,2) }}. A payment can never exceed it.</p>@endif
@@ -268,7 +291,7 @@ document.addEventListener('DOMContentLoaded', () => {
     filterAccounts();
 });
 </script>
-@endcan
+@endif
 @can('payroll.post')
 <div class="modal fade" id="reverseModal" tabindex="-1" aria-labelledby="reverseModalTitle" aria-hidden="true"><div class="modal-dialog"><form class="modal-content" method="POST" action="{{ route('payroll-runs.reverse',$run) }}" data-submit-once>@csrf
     <div class="modal-header"><h2 class="modal-title fs-5" id="reverseModalTitle">Reverse payroll accrual</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>

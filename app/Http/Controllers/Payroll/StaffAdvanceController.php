@@ -70,12 +70,13 @@ class StaffAdvanceController extends Controller
             ->with(['employee:id,employee_code,name,designation', 'branch', 'firstRecoveryPeriod', 'component', 'creator', 'submitter', 'approver', 'history.actor', 'disbursement'])
             ->findOrFail($staffAdvance->id);
         if ($sensitive) {
-            $advance->load(['instalments.period', 'instalments.payrollRunLine.run']);
+            $advance->load(['instalments.period', 'instalments.payrollRunLine.run.journalEntry']);
         }
 
         return view('payroll.advances.show', [
             'advance' => $advance, 'sensitive' => $sensitive, 'policyApproved' => $runs->policyApproved(),
             'canApprove' => $service->canApprove($advance, $user),
+            'effectiveSettlementDate' => $recovery->effectiveSettlementDate($advance),
             'disbursements' => $sensitive && $advance->status === StaffAdvanceStatus::Approved && $user->can('staff_advances.manage') ? $service->eligibleDisbursements($advance) : collect(),
         ]);
     }

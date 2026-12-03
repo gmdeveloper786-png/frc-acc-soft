@@ -70,7 +70,8 @@ class CashMovementReader
             return $result;
         }
 
-        $opening = $this->balances($cashIds, $branchIds, '<', $from);
+        $includeBoundaryOpening = $from <= $to;
+        $opening = $this->balances($cashIds, $branchIds, '<', $from, $includeBoundaryOpening);
         $closing = $this->balances($cashIds, $branchIds, '<=', $to);
         foreach (array_unique([...array_keys($opening), ...array_keys($closing)]) as $accountId) {
             $result['cash_accounts'][$accountId] = ['opening' => $opening[$accountId] ?? $zero, 'closing' => $closing[$accountId] ?? $zero];
@@ -82,6 +83,13 @@ class CashMovementReader
         $rows = $this->counted($branchIds)
             ->whereDate('journal_entries.transaction_date', '>=', $from)
             ->whereDate('journal_entries.transaction_date', '<=', $to)
+            ->when($includeBoundaryOpening, function (Builder $query) use ($from): void {
+                $query->where(function (Builder $inner) use ($from): void {
+                    $inner->whereDate('journal_entries.transaction_date', '>', $from)
+                        ->orWhereNull('journal_entries.source_type')
+                        ->orWhere('journal_entries.source_type', '!=', 'opening_balance');
+                });
+            })
             ->whereIn('journal_lines.journal_entry_id', DB::table('journal_lines as cash_lines')->whereIn('cash_lines.account_id', $cashIds)->select('cash_lines.journal_entry_id'))
             ->groupBy('journal_lines.journal_entry_id', 'journal_lines.account_id', 'journal_entries.reversal_of_id')
             ->orderBy('journal_lines.journal_entry_id')
@@ -155,10 +163,18 @@ class CashMovementReader
      * @param  list<int>|null  $branchIds
      * @return array<int, BigDecimal>
      */
-    private function balances(array $cashIds, ?array $branchIds, string $operator, string $date): array
+    private function balances(array $cashIds, ?array $branchIds, string $operator, string $date, bool $includeBoundaryOpening = false): array
     {
         $sums = $this->counted($branchIds)
-            ->whereDate('journal_entries.transaction_date', $operator, $date)
+            ->where(function (Builder $query) use ($operator, $date, $includeBoundaryOpening): void {
+                $query->whereDate('journal_entries.transaction_date', $operator, $date);
+                if ($includeBoundaryOpening) {
+                    $query->orWhere(function (Builder $boundary) use ($date): void {
+                        $boundary->whereDate('journal_entries.transaction_date', '=', $date)
+                            ->where('journal_entries.source_type', 'opening_balance');
+                    });
+                }
+            })
             ->whereIn('journal_lines.account_id', $cashIds)
             ->groupBy('journal_lines.account_id')
             ->selectRaw('journal_lines.account_id as account_id, SUM(journal_lines.debit) as debit, SUM(journal_lines.credit) as credit')

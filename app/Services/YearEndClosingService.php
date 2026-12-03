@@ -17,6 +17,7 @@ use App\Models\User;
 use App\Models\VoucherType;
 use App\Services\Reports\Statements\LedgerActivityReader;
 use Brick\Math\BigDecimal;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -72,20 +73,23 @@ class YearEndClosingService
         }
 
         $mapping = AccountMapping::query()->with('account')->where('mapping_key', AccountMappingKey::AccumulatedSurplus->value)->first();
+        $blockers = $this->blockers($year, $this->balances($year));
+        $hasPostPermission = $this->canPost($actor);
 
         return [
             'branches' => $rows,
             'total_income' => AccountingDecimal::string($income),
             'total_expenses' => AccountingDecimal::string($expenses),
             'surplus' => AccountingDecimal::string($income->minus($expenses)),
-            'blockers' => $this->blockers($year, $this->balances($year)),
+            'blockers' => $blockers,
             'accumulated_surplus' => $mapping?->account,
             'closing_journals' => JournalEntry::query()->with('branch')
                 ->where('source_type', self::SOURCE_TYPE)->where('source_id', (string) $year->id)
                 ->whereIn('branch_id', $branches->modelKeys())
                 ->orderBy('id')->get(),
             'closing_date' => $year->end_date->toDateString(),
-            'can_post' => $this->canPost($actor),
+            'has_post_permission' => $hasPostPermission,
+            'can_post' => $hasPostPermission && $blockers === [],
         ];
     }
 
@@ -184,6 +188,12 @@ class YearEndClosingService
         $blockers = [];
         if ($year->status !== FiscalYearStatus::Open) {
             $blockers[] = "Fiscal year {$year->name} is not open. Only an open year can be closed off.";
+        }
+
+        $today = CarbonImmutable::now(config('app.timezone'))->toDateString();
+        if ($today <= $year->end_date->toDateString()) {
+            $earliest = $year->end_date->copy()->addDay()->format('d M Y');
+            $blockers[] = "Fiscal year {$year->name} ends on {$year->end_date->format('d M Y')}. Year-end closing can only be posted on or after {$earliest}.";
         }
 
         $period = $this->finalPeriod($year);

@@ -50,11 +50,12 @@ class StoreInventoryMovementRequest extends FormRequest
             'direction' => [$kind === 'adjustment' ? 'required' : 'exclude', 'in:increase,decrease'],
             'purchase_order_id' => [$kind === 'receipt' ? 'nullable' : 'exclude', 'integer', 'exists:purchase_orders,id'],
             'purchase_order_line_id' => [$kind === 'receipt' ? 'nullable' : 'exclude', 'integer', 'exists:purchase_order_lines,id'],
+            'issue_movement_id' => [$kind === 'return' ? 'required' : 'exclude', 'integer', 'exists:inventory_movements,id'],
         ];
     }
 
     public function attributes(): array
     {
-        return ['item_id' => 'item', 'location_id' => 'location', 'branch_id' => 'branch', 'issued_to' => 'recipient', 'purchase_order_id' => 'purchase order', 'purchase_order_line_id' => 'purchase order line'];
+        return ['item_id' => 'item', 'location_id' => 'location', 'branch_id' => 'branch', 'issued_to' => 'recipient', 'purchase_order_id' => 'purchase order', 'purchase_order_line_id' => 'purchase order line', 'issue_movement_id' => 'original issue movement'];
     }
 }

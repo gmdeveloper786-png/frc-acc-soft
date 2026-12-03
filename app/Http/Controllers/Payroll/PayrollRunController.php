@@ -77,6 +77,15 @@ class PayrollRunController extends Controller
         return view('payroll.runs.show', [
             ...$this->detail($run, $sensitive, $service),
             'canApprove' => $service->canApprove($run, $user),
+            'canPost' => $service->canPost($run, $user),
+            'postingBlockedReason' => $service->postingBlockedReason($run),
+            'canReopenApproved' => $service->canReopenApproved($run, $user),
+            'canCreatePayment' => $service->canCreatePayment($run, $user),
+            'paymentUnavailableReason' => $service->paymentUnavailableReason($run),
+            'accrualEffectiveDate' => $service->accrualEffectiveDate($run)->toDateString(),
+            'isBeforePostingCutoff' => $service->isBeforePostingCutoff($run),
+            'postingCutoffDate' => $service->postingCutoffDate($run),
+            'effectiveTodayDate' => $service->effectiveTodayDate(),
             'isMaker' => in_array($user->id, [$run->created_by, $run->validated_by, $run->submitted_by], true),
             'financialAccounts' => $user->can('payroll.pay')
                 ? FinancialAccount::query()
@@ -160,6 +169,14 @@ class PayrollRunController extends Controller
         $service->revertToDraft($payrollRun, $request->user());
 
         return back()->with('status', 'Payroll run returned to draft.');
+    }
+
+    public function reopen(Request $request, PayrollRun $payrollRun, PayrollRunService $service): RedirectResponse
+    {
+        $data = $request->validate(['reason' => ['required', 'string', 'min:5', 'max:2000']]);
+        $service->reopenApproved($payrollRun, $data['reason'], $request->user());
+
+        return back()->with('status', 'Approved payroll run reopened as a draft for final review. Fresh validation and approval are required before posting.');
     }
 
     public function discard(Request $request, PayrollRun $payrollRun, PayrollRunService $service): RedirectResponse

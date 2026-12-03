@@ -76,7 +76,7 @@ class InventoryService
     }
 
     /**
-     * Stock coming back from a recipient.
+     * Stock coming back from a recipient against a previously posted issue.
      *
      * @param  array<string, mixed>  $data
      */
@@ -86,8 +86,39 @@ class InventoryService
 
         return $this->idempotent($this->idempotencyKey($data), $actor, function () use ($data, $actor): InventoryMovement {
             [$item, $branch, $location] = $this->guardTarget($data['item_id'], $data['branch_id'], $data['location_id'], $actor);
+            $issue = $this->guardIssueMovement($data['issue_movement_id'] ?? null, $item, $branch, $location);
+            $quantity = $this->quantity($data['quantity'] ?? null);
 
-            return $this->post($item, $branch, $location, InventoryMovementType::Return, $this->quantity($data['quantity'] ?? null), $data, $actor);
+            return DB::transaction(function () use ($item, $branch, $location, $issue, $quantity, $data, $actor): InventoryMovement {
+                // Lock the issue movement row to prevent concurrent over-returns
+                $lockedIssue = InventoryMovement::query()->lockForUpdate()->findOrFail($issue->id);
+                $remaining = AccountingDecimal::of($lockedIssue->remainingReturnableQuantity());
+
+                if ($quantity->isGreaterThan($remaining)) {
+                    throw ValidationException::withMessages([
+                        'quantity' => 'Return quantity ('.AccountingDecimal::string($quantity).') exceeds remaining returnable quantity ('.AccountingDecimal::string($remaining).") for Issue #{$lockedIssue->id}.",
+                    ]);
+                }
+
+                // Copy recipient from original issue to ensure authenticity
+                $data['issued_to'] = $lockedIssue->issued_to;
+
+                $balance = $this->lockBalance($item->id, $branch->id, $location->id);
+                $this->applyChange($balance, $quantity);
+
+                return $this->record(
+                    $item,
+                    $branch,
+                    $location,
+                    InventoryMovementType::Return,
+                    $quantity,
+                    $data,
+                    $actor,
+                    InventoryMovementStatus::Posted,
+                    ['issue_movement_id' => $lockedIssue->id],
+                    $balance
+                );
+            }, 3);
         });
     }
 
@@ -366,6 +397,63 @@ class InventoryService
     }
 
     /**
+     * Validate and retrieve the original issue movement for a stock return.
+     */
+    private function guardIssueMovement(mixed $issueMovementId, InventoryItem $item, Branch $branch, InventoryLocation $location): InventoryMovement
+    {
+        if (blank($issueMovementId)) {
+            throw ValidationException::withMessages(['issue_movement_id' => 'Select a valid original issue movement to return stock against.']);
+        }
+
+        $issue = InventoryMovement::query()->find($issueMovementId);
+        if (! $issue) {
+            throw ValidationException::withMessages(['issue_movement_id' => 'The selected original issue movement does not exist.']);
+        }
+        if ($issue->type !== InventoryMovementType::Issue) {
+            throw ValidationException::withMessages(['issue_movement_id' => 'The selected movement is not an issue movement.']);
+        }
+        if ($issue->status !== InventoryMovementStatus::Posted) {
+            throw ValidationException::withMessages(['issue_movement_id' => 'Only posted issue movements can be returned.']);
+        }
+        if ($issue->item_id !== $item->id) {
+            throw ValidationException::withMessages(['issue_movement_id' => 'The selected issue belongs to a different inventory item.']);
+        }
+        if ($issue->branch_id !== $branch->id) {
+            throw ValidationException::withMessages(['issue_movement_id' => 'The selected issue belongs to a different branch.']);
+        }
+        if ($issue->location_id !== $location->id) {
+            throw ValidationException::withMessages(['issue_movement_id' => 'The selected issue belongs to a different storage location.']);
+        }
+        if (! AccountingDecimal::of($issue->remainingReturnableQuantity())->isPositive()) {
+            throw ValidationException::withMessages(['issue_movement_id' => "Issue #{$issue->id} has already been fully returned."]);
+        }
+
+        return $issue;
+    }
+
+    /**
+     * Eligible posted issues with remaining returnable quantity across the specified branches.
+     *
+     * @param  iterable<int>  $branchIds
+     * @return Collection<int, InventoryMovement>
+     */
+    public function returnableIssues(iterable $branchIds, ?int $itemId = null, ?int $locationId = null): Collection
+    {
+        return InventoryMovement::query()
+            ->with(['item:id,item_code,name,unit_of_measure', 'branch:id,name', 'location:id,name', 'returns'])
+            ->whereIn('branch_id', collect($branchIds)->all())
+            ->where('type', InventoryMovementType::Issue->value)
+            ->where('status', InventoryMovementStatus::Posted->value)
+            ->when($itemId, fn ($query) => $query->where('item_id', $itemId))
+            ->when($locationId, fn ($query) => $query->where('location_id', $locationId))
+            ->orderByDesc('transaction_date')
+            ->orderByDesc('id')
+            ->get()
+            ->filter(fn (InventoryMovement $m) => AccountingDecimal::of($m->remainingReturnableQuantity())->isPositive())
+            ->values();
+    }
+
+    /**
      * Lock the balance, apply the signed quantity and append the movement.
      *
      * @param  array<string, mixed>  $data
@@ -449,6 +537,7 @@ class InventoryService
             'type' => $movement->type->value, 'quantity' => $movement->quantity, 'status' => $movement->status->value,
             'issued_to' => $movement->issued_to, 'reference' => $movement->reference, 'transfer_group' => $movement->transfer_group,
             'purchase_order_id' => $movement->purchase_order_id,
+            'issue_movement_id' => $movement->issue_movement_id,
         ];
     }
 

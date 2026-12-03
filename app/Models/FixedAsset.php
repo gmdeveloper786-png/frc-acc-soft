@@ -6,12 +6,14 @@ use App\Enums\DepreciationRunStatus;
 use App\Enums\FixedAssetStatus;
 use App\Services\AccountingDecimal;
 use Brick\Math\BigDecimal;
+use Carbon\CarbonInterface;
 use Database\Factories\FixedAssetFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Carbon;
 use LogicException;
 
 #[Fillable(['asset_code', 'name', 'category_id', 'description', 'acquisition_date', 'in_service_date', 'acquisition_cost', 'residual_value', 'useful_life_months', 'opening_accumulated_depreciation', 'branch_id', 'location', 'custodian', 'vendor_id', 'purchase_bill_id', 'asset_account_id', 'accumulated_depreciation_account_id', 'depreciation_expense_account_id', 'status', 'created_by', 'activated_at', 'retired_at', 'retirement_reason'])]
@@ -61,10 +63,31 @@ class FixedAsset extends Model
 
     /**
      * Opening accumulated depreciation plus the active lines of posted runs.
+     * When $asOf is provided, only includes qualifying depreciation entries dated on or before that cutoff.
      * Never stored: it is always derived from posted history.
      */
-    public function accumulatedDepreciation(): string
+    public function accumulatedDepreciation(CarbonInterface|string|null $asOf = null): string
     {
+        if ($asOf !== null) {
+            $cutoff = $asOf instanceof CarbonInterface ? $asOf->toDateString() : Carbon::parse($asOf)->toDateString();
+
+            $sum = $this->depreciationLines()
+                ->where('active_key', DepreciationRunLine::ACTIVE)
+                ->whereHas('run', function ($query) use ($cutoff) {
+                    $query->where('status', DepreciationRunStatus::Posted->value)
+                        ->where(function ($q) use ($cutoff) {
+                            $q->whereHas('journalEntry', fn ($jq) => $jq->whereDate('transaction_date', '<=', $cutoff))
+                                ->orWhereHas('accountingPeriod', fn ($pq) => $pq->whereDate('end_date', '<=', $cutoff));
+                        });
+                })
+                ->sum('depreciation_amount');
+
+            $accumulated = AccountingDecimal::of($this->opening_accumulated_depreciation)
+                ->plus(AccountingDecimal::of((string) $sum));
+
+            return AccountingDecimal::string($accumulated);
+        }
+
         // List pages eager load postedLines so this does not run one query per asset.
         $lines = $this->relationLoaded('postedLines') ? $this->postedLines : $this->postedLines()->get(['depreciation_amount']);
         $accumulated = $lines
@@ -73,9 +96,9 @@ class FixedAsset extends Model
         return AccountingDecimal::string($accumulated);
     }
 
-    public function netBookValue(): string
+    public function netBookValue(CarbonInterface|string|null $asOf = null): string
     {
-        return AccountingDecimal::string(AccountingDecimal::of($this->acquisition_cost)->minus(AccountingDecimal::of($this->accumulatedDepreciation())));
+        return AccountingDecimal::string(AccountingDecimal::of($this->acquisition_cost)->minus(AccountingDecimal::of($this->accumulatedDepreciation($asOf))));
     }
 
     public function category(): BelongsTo

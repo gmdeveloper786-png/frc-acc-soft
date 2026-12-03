@@ -28,3 +28,4 @@ Thumbs.db
 payroll.xlsx
 # Restricted MySQL QA account for tests/Qa and tests/Concurrency (never commit)
 .env.qa-mysql
+.env.production

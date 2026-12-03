@@ -542,3 +542,97 @@ test('asset screens render real figures and the policy warning', function () {
     $this->get(route('depreciation-runs.create', ['branch_id' => $this->branch->id, 'accounting_period_id' => assetPeriod($this, 2)->id]))->assertOk()->assertSee('Preview only')->assertSee($asset->asset_code);
     $this->get(route('depreciation-runs.show', $run))->assertOk()->assertSee($run->journalEntry->voucher_number);
 });
+
+test('asset register cutoff as of 06 November excludes depreciation posted for 30 November while 30 November includes it', function () {
+    assetApprovePolicy();
+    $asset = assetActive($this, [
+        'name' => 'DEMO UAT Office Furniture Set',
+        'acquisition_date' => '2026-11-05',
+        'in_service_date' => '2026-11-05',
+        'acquisition_cost' => '60000.0000',
+        'useful_life_months' => 60,
+        'residual_value' => '0.0000',
+        'opening_accumulated_depreciation' => '0.0000',
+    ]);
+    $novPeriod = assetPeriod($this, 11);
+    $run = assetPostedRun($this, $novPeriod);
+
+    // As of 06 Nov 2026: cost 60,000, depreciation 0, net book value 60,000
+    $responseNov6 = $this->get(route('fixed-assets.register', [
+        'branch_id' => $this->branch->id,
+        'category_id' => $this->category->id,
+        'as_of' => '2026-11-06',
+    ]))->assertOk();
+
+    $responseNov6->assertSee('As of 06 Nov 2026')
+        ->assertSee($asset->asset_code)
+        ->assertSee('60,000.00')
+        ->assertDontSee('59,000.00');
+
+    expect($asset->accumulatedDepreciation('2026-11-06'))->toBe('0.0000')
+        ->and($asset->netBookValue('2026-11-06'))->toBe('60000.0000');
+
+    // As of 30 Nov 2026: cost 60,000, depreciation 1,000, net book value 59,000
+    $responseNov30 = $this->get(route('fixed-assets.register', [
+        'branch_id' => $this->branch->id,
+        'category_id' => $this->category->id,
+        'as_of' => '2026-11-30',
+    ]))->assertOk();
+
+    $responseNov30->assertSee('As of 30 Nov 2026')
+        ->assertSee($asset->asset_code)
+        ->assertSee('60,000.00')
+        ->assertSee('1,000.00')
+        ->assertSee('59,000.00');
+
+    expect($asset->accumulatedDepreciation('2026-11-30'))->toBe('1000.0000')
+        ->and($asset->netBookValue('2026-11-30'))->toBe('59000.0000');
+});
+
+test('asset register cutoff preserves opening accumulated depreciation and ignores reversed depreciation runs', function () {
+    assetApprovePolicy();
+    $asset = assetActive($this, [
+        'acquisition_date' => '2026-11-01',
+        'in_service_date' => '2026-11-01',
+        'acquisition_cost' => '60000.0000',
+        'useful_life_months' => 60,
+        'opening_accumulated_depreciation' => '1500.0000',
+    ]);
+    $novPeriod = assetPeriod($this, 11);
+    $run = assetPostedRun($this, $novPeriod);
+
+    app(DepreciationRunService::class)->reverse($run, 'UAT test reversal', $this->maker);
+
+    $responseNov30 = $this->get(route('fixed-assets.register', [
+        'branch_id' => $this->branch->id,
+        'category_id' => $this->category->id,
+        'as_of' => '2026-11-30',
+    ]))->assertOk();
+
+    $responseNov30->assertSee('1,500.00')
+        ->assertSee('58,500.00')
+        ->assertDontSee('2,500.00');
+
+    expect($asset->accumulatedDepreciation('2026-11-30'))->toBe('1500.0000')
+        ->and($asset->netBookValue('2026-11-30'))->toBe('58500.0000');
+});
+
+test('asset acquired after the as-of cutoff date is excluded from the register', function () {
+    assetApprovePolicy();
+    $asset = assetActive($this, [
+        'name' => 'Future Asset',
+        'acquisition_date' => '2026-11-15',
+        'in_service_date' => '2026-11-15',
+        'acquisition_cost' => '30000.0000',
+    ]);
+
+    $this->get(route('fixed-assets.register', [
+        'branch_id' => $this->branch->id,
+        'as_of' => '2026-11-06',
+    ]))->assertOk()->assertDontSee('Future Asset');
+
+    $this->get(route('fixed-assets.register', [
+        'branch_id' => $this->branch->id,
+        'as_of' => '2026-11-30',
+    ]))->assertOk()->assertSee('Future Asset');
+});

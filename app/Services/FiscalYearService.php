@@ -57,17 +57,47 @@ class FiscalYearService
         });
     }
 
-    public function close(FiscalYear $year, User $actor): void
+    /** @return list<string> */
+    public function closeBlockers(FiscalYear $year): array
     {
         if ($year->status !== FiscalYearStatus::Open) {
-            throw ValidationException::withMessages(['status' => 'Only an open fiscal year can be closed.']);
+            return ['Only an open fiscal year can be closed.'];
+        }
+
+        $blockers = [];
+        $today = CarbonImmutable::now(config('app.timezone'))->toDateString();
+        if ($today <= $year->end_date->toDateString()) {
+            $earliest = $year->end_date->copy()->addDay()->format('d M Y');
+            $blockers[] = "Fiscal year {$year->name} ends on {$year->end_date->format('d M Y')} and cannot be closed before {$earliest}.";
         }
         if ($this->closing->hasUnclosedBalance($year)) {
-            throw ValidationException::withMessages(['closing' => 'Post the year-end closing entry before closing the fiscal year.']);
+            $blockers[] = 'Post the year-end closing entry before closing the fiscal year.';
         }
         if ($year->periods()->where('status', '!=', AccountingPeriodStatus::Closed->value)->exists()) {
-            throw ValidationException::withMessages(['periods' => 'Close every accounting period before closing the fiscal year.']);
+            $blockers[] = 'Close every accounting period before closing the fiscal year.';
         }
+
+        return $blockers;
+    }
+
+    public function canClose(User $actor): bool
+    {
+        return $actor->can('fiscal_years.close') && $actor->can('branches.view_all');
+    }
+
+    public function close(FiscalYear $year, User $actor): void
+    {
+        abort_unless($this->canClose($actor), 403);
+
+        $blockers = $this->closeBlockers($year);
+        if ($blockers !== []) {
+            $key = $year->status !== FiscalYearStatus::Open
+                ? 'status'
+                : (str_contains($blockers[0], 'cannot be closed before') ? 'end_date' : (str_contains($blockers[0], 'year-end closing') ? 'closing' : 'periods'));
+
+            throw ValidationException::withMessages([$key => $blockers]);
+        }
+
         DB::transaction(function () use ($year, $actor): void {
             $year->update(['status' => FiscalYearStatus::Closed, 'is_current' => false, 'closed_by' => $actor->id, 'closed_at' => now()]);
             $this->audit->log('fiscal_year.closed', $year, ['year_end_closing_check' => 'income_and_expenditure_closed']);

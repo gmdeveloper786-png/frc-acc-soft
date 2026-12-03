@@ -36,6 +36,7 @@ use App\Services\Payroll\StaffAdvanceService;
 use App\Services\PettyCash\ImprestLedgerService;
 use App\Support\AppSettings;
 use Brick\Math\BigDecimal;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -119,6 +120,7 @@ class OperationalTransactionService
             }
             $this->guardObligation($transaction, $lockedPayableObligation);
             $this->guardTransactionFloat($transaction);
+            $this->guardSalaryPaymentDates($transaction);
             if ($transaction->type === OperationalTransactionType::Donation && $transaction->fund_id && $transaction->donation_category_id) {
                 $fund = Fund::query()->find($transaction->fund_id);
                 if ($fund) {
@@ -151,6 +153,7 @@ class OperationalTransactionService
             }
             $this->guardObligation($transaction, $lockedPayableObligation);
             $this->guardTransactionFloat($transaction);
+            $this->guardSalaryPaymentDates($transaction);
             $transaction->update(['status' => OperationalTransactionStatus::Approved, 'approval_tier' => $this->currentTier($transaction), 'approved_by' => $actor->id, 'approved_at' => now()]);
             $this->audit->log($prefix.'.approved', $transaction, ['approval_tier' => $transaction->approval_tier, 'authority_basis' => $basis, 'split_warning' => $this->splits->analyze($transaction)]);
 
@@ -297,6 +300,7 @@ class OperationalTransactionService
             }
             $this->guardObligation($transaction, $lockedPayableObligation);
             $this->guardTransactionFloat($transaction);
+            $this->guardSalaryPaymentDates($transaction);
             $transaction->update(['status' => OperationalTransactionStatus::Disbursed, 'disbursed_by' => $actor->id, 'disbursed_at' => now()]);
             $this->audit->log($prefix.'.disbursed', $transaction);
 
@@ -385,7 +389,47 @@ class OperationalTransactionService
             }
         }
 
+        if ($error = $this->salaryPaymentDateError($transaction)) {
+            return $error;
+        }
+
         return null;
+    }
+
+    private function salaryPaymentDateError(OperationalTransaction $transaction): ?string
+    {
+        $runId = null;
+        if (preg_match('/^payroll_run:(\d+)$/', (string) $transaction->source_reference, $match) === 1) {
+            $runId = (int) $match[1];
+        } else {
+            $runId = PayrollRunPayment::query()->where('operational_transaction_id', $transaction->id)->value('payroll_run_id');
+        }
+        if (! $runId) {
+            return null;
+        }
+
+        $today = CarbonImmutable::now($this->settings->string('app.timezone', (string) config('app.timezone', 'Asia/Karachi')))->toDateString();
+        $txDate = $transaction->transaction_date?->toDateString();
+        if (! $txDate || $txDate > $today) {
+            return "Salary payment date cannot be in the future (after {$today}). Record the actual disbursement date.";
+        }
+
+        $run = PayrollRun::query()->with(['period', 'journalEntry'])->find($runId);
+        if ($run) {
+            $accrualDate = ($run->journalEntry?->transaction_date ?? $run->period?->end_date)?->toDateString();
+            if ($accrualDate && $txDate < $accrualDate) {
+                return "Salary payment date cannot be earlier than the payroll accrual date ({$accrualDate}).";
+            }
+        }
+
+        return null;
+    }
+
+    private function guardSalaryPaymentDates(OperationalTransaction $transaction): void
+    {
+        if ($message = $this->salaryPaymentDateError($transaction)) {
+            throw ValidationException::withMessages(['transaction_date' => $message]);
+        }
     }
 
     public function post(OperationalTransaction $transaction, User $actor): OperationalTransaction
@@ -411,6 +455,7 @@ class OperationalTransactionService
             ], $transaction->branch);
             $this->guardObligation($transaction, $lockedPayableObligation);
             $this->guardTransactionFloat($transaction);
+            $this->guardSalaryPaymentDates($transaction);
             if ($transaction->type === OperationalTransactionType::Donation) {
                 $this->guardDonationPosting($transaction);
             }

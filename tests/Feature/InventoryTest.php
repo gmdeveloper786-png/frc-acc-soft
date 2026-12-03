@@ -269,12 +269,13 @@ test('approval re-checks stock and rejection leaves stock unchanged', function (
 
 test('return increases stock', function () {
     inventoryService()->receive(inventoryPayload($this, '10'), $this->maker);
-    inventoryService()->issue(inventoryPayload($this, '6', ['issued_to' => 'Speech Therapy']), $this->maker);
-    $movement = inventoryService()->returnStock(inventoryPayload($this, '2.5', ['issued_to' => 'Speech Therapy', 'notes' => 'Unused items']), $this->maker);
+    $issue = inventoryService()->issue(inventoryPayload($this, '6', ['issued_to' => 'Speech Therapy']), $this->maker);
+    $movement = inventoryService()->returnStock(inventoryPayload($this, '2.5', ['issue_movement_id' => $issue->id, 'issued_to' => 'Speech Therapy', 'notes' => 'Unused items']), $this->maker);
 
     expect($movement->type)->toBe(InventoryMovementType::Return)
         ->and($movement->quantity)->toBe('2.5000')
         ->and($movement->issued_to)->toBe('Speech Therapy')
+        ->and($movement->issue_movement_id)->toBe($issue->id)
         ->and(inventoryBalance($this))->toBe('6.5000')
         ->and(AuditLog::query()->where('event', 'inventory.returned')->exists())->toBeTrue();
 });
@@ -419,8 +420,8 @@ test('no journal entries or journal lines exist after all inventory activity', f
     $order = inventoryApprovedPurchaseOrder($this, $this->branch);
 
     inventoryService()->receive(inventoryPayload($this, '20', ['purchase_order_id' => $order->id]), $this->maker);
-    inventoryService()->issue(inventoryPayload($this, '5', ['issued_to' => 'Ward A']), $this->maker);
-    inventoryService()->returnStock(inventoryPayload($this, '1', ['issued_to' => 'Ward A']), $this->maker);
+    $issue = inventoryService()->issue(inventoryPayload($this, '5', ['issued_to' => 'Ward A']), $this->maker);
+    inventoryService()->returnStock(inventoryPayload($this, '1', ['issue_movement_id' => $issue->id, 'issued_to' => 'Ward A']), $this->maker);
     inventoryService()->transfer([
         'item_id' => $this->item->id, 'from_branch_id' => $this->branch->id, 'from_location_id' => $this->location->id,
         'to_branch_id' => $this->otherBranch->id, 'to_location_id' => $this->otherLocation->id, 'quantity' => '6', 'transaction_date' => '2026-01-16',

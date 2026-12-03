@@ -270,8 +270,10 @@ describe('with a configured chart', function () {
 
         $this->actingAs($this->accountant)->get(route('cash-flow.statement', cashflowQuery($this)))->assertOk()
             ->assertSee('Not final: classification incomplete')->assertSee('Unclassified — configuration required')->assertSee('Accounts Payable')
+            ->assertDontSee(route('cash-flow.classification.index', ['activity' => 'unclassified']), false);
+        $this->actingAs($this->admin)->get(route('cash-flow.statement', cashflowQuery($this)))->assertOk()
             ->assertSee(route('cash-flow.classification.index', ['activity' => 'unclassified']), false);
-        $csv = $this->get(route('cash-flow.statement.export', ['format' => 'csv', ...cashflowQuery($this)]))->assertOk()->streamedContent();
+        $csv = $this->actingAs($this->accountant)->get(route('cash-flow.statement.export', ['format' => 'csv', ...cashflowQuery($this)]))->assertOk()->streamedContent();
         expect($csv)->toContain('Not final: classification incomplete')->toContain('211001 Accounts Payable",0.0000,150.0000,-150.0000');
 
         CashFlowClassification::factory()->create(['account_id' => $this->payable->id, 'activity' => 'operating']);
@@ -399,14 +401,20 @@ describe('with a configured chart', function () {
     test('classification is managed with permission, validation and an audit trail', function () {
         $group = Account::factory()->create(['code' => '510000', 'name' => 'Operating Expenses', 'account_type' => 'expense', 'level' => 'group', 'is_postable' => false]);
         $inactive = Account::factory()->create(['code' => '511099', 'name' => 'Closed Ledger', 'account_type' => 'expense', 'is_active' => false]);
+        $approver = cashflowUser(SystemRole::Approver, $this->branch);
         $auditor = cashflowUser(SystemRole::Auditor, $this->branch);
+        $director = cashflowUser(SystemRole::Director, $this->branch);
+        $directGrantWithoutAllBranches = cashflowUser(SystemRole::Accountant, $this->branch);
+        $directGrantWithoutAllBranches->givePermissionTo('cash_flow.manage_classification');
         $update = fn (Account $account, ?string $activity) => $this->from(route('cash-flow.classification.index'))->put(route('cash-flow.classification.update', $account), ['activity' => $activity]);
 
-        $this->actingAs($auditor);
-        $this->get(route('cash-flow.classification.index'))->assertOk()->assertSee('Accounts Payable')->assertDontSee('Set activity');
-        $update($this->payable, 'financing')->assertForbidden();
+        foreach ([$this->accountant, $approver, $auditor, $director, $directGrantWithoutAllBranches] as $restrictedUser) {
+            $this->actingAs($restrictedUser);
+            $this->get(route('cash-flow.classification.index'))->assertOk()->assertSee('Accounts Payable')->assertDontSee('Set activity');
+            $update($this->payable, 'financing')->assertForbidden();
+        }
 
-        $this->actingAs($this->accountant);
+        $this->actingAs($this->admin);
         $this->get(route('cash-flow.classification.index'))->assertOk()->assertSee('Accounts Payable')->assertSee('Set activity')->assertSee('1 unclassified')
             ->assertDontSee('Cash in Hand')->assertDontSee('Bank Current Account')->assertDontSee('Operating Expenses')->assertDontSee('Closed Ledger');
         $this->get(route('cash-flow.classification.index', ['activity' => 'unclassified']))->assertOk()->assertSee('Accounts Payable')->assertDontSee('Rent Expense');
@@ -416,8 +424,8 @@ describe('with a configured chart', function () {
         $classification = CashFlowClassification::query()->where('account_id', $this->payable->id)->firstOrFail();
         $set = AuditLog::query()->where('event', 'cash_flow.classification_set')->latest('id')->firstOrFail();
         expect($classification->activity)->toBe(CashFlowActivity::Financing)
-            ->and($classification->updated_by)->toBe($this->accountant->id)
-            ->and($set->actor_id)->toBe($this->accountant->id)
+            ->and($classification->updated_by)->toBe($this->admin->id)
+            ->and($set->actor_id)->toBe($this->admin->id)
             ->and($set->properties)->toMatchArray(['account_code' => '211001', 'previous_activity' => null, 'activity' => 'financing']);
 
         $update($this->payable, 'operating')->assertSessionHasNoErrors();
@@ -447,5 +455,150 @@ describe('with a configured chart', function () {
             ->and($statement['sections']['investing']['outflows'])->toBe('0.0000')
             ->and($statement['unclassified']['rows'][0]['account']->id)->toBe($ledger->id)
             ->and($statement['is_final'])->toBeFalse();
+    });
+
+    test('boundary-date opening balance journals are folded into opening cash and excluded from full-year inflows and outflows while reconciling all period cutoffs', function () {
+        $october = AccountingPeriod::factory()->create(['fiscal_year_id' => $this->year->id, 'name' => 'October 2026', 'period_number' => 10, 'start_date' => '2026-10-01', 'end_date' => '2026-10-31', 'status' => AccountingPeriodStatus::Open]);
+        $november = AccountingPeriod::factory()->create(['fiscal_year_id' => $this->year->id, 'name' => 'November 2026', 'period_number' => 11, 'start_date' => '2026-11-01', 'end_date' => '2026-11-30', 'status' => AccountingPeriodStatus::Open]);
+
+        $pettyCash = Account::factory()->create(['code' => '111004', 'name' => 'Petty Cash - Rehab Centre', 'account_type' => 'asset', 'normal_balance' => 'debit']);
+        FinancialAccount::factory()->create(['type' => 'petty_cash', 'name' => 'Petty Cash Float', 'account_id' => $pettyCash->id, 'branch_id' => $this->branch->id]);
+
+        $receivable = Account::factory()->create(['code' => '113002', 'name' => 'Client Service Fees Receivable', 'account_type' => 'asset', 'normal_balance' => 'debit']);
+        $staffAdvance = Account::factory()->create(['code' => '114001', 'name' => 'Staff Advances', 'account_type' => 'asset', 'normal_balance' => 'debit']);
+        $salariesPayable = Account::factory()->create(['code' => '212001', 'name' => 'Salaries Payable', 'account_type' => 'liability', 'normal_balance' => 'credit']);
+        $surplus = Account::factory()->create(['code' => '311002', 'name' => 'Accumulated Surplus / (Deficit)', 'account_type' => 'equity', 'normal_balance' => 'credit']);
+        $dayProgIncome = Account::factory()->create(['code' => '421005', 'name' => 'Day Programme Fees', 'account_type' => 'income', 'normal_balance' => 'credit']);
+        $donationsIncome = Account::factory()->create(['code' => '431001', 'name' => 'Donations & Grants', 'account_type' => 'income', 'normal_balance' => 'credit']);
+
+        // 1. Composite opening balance journal on 2026-01-01 (source_type = opening_balance): Cash 85k + Petty 15k + Bank 650k = 750k cash; plus AR 140k, AP 75k, SalPay 55k, Surplus 760k
+        $openingJournal = cashflowJournal($this, '2026-01-01', [
+            [$this->cash, '85000.0000', '0'],
+            [$pettyCash, '15000.0000', '0'],
+            [$this->bank, '650000.0000', '0'],
+            [$receivable, '140000.0000', '0'],
+            [$this->payable, '0', '75000.0000'],
+            [$salariesPayable, '0', '55000.0000'],
+            [$surplus, '0', '760000.0000'],
+        ]);
+        DB::table('journal_entries')->where('id', $openingJournal->id)->update(['source_system' => 'accounting', 'source_type' => 'opening_balance', 'source_id' => 1]);
+
+        // 2. October 2026 operational cash movements: Inflows = 23,000 (13k therapy + 5k day prog + 5k donation), Outflows = 3,800 (3,200 AP + 500 rent/elec + 100 advance), Internal transfers = 700
+        $fee1 = cashflowJournal($this, '2026-10-13', [[$this->cash, '3000.0000', '0'], [$this->income, '0', '3000.0000']]);
+        DB::table('journal_entries')->where('id', $fee1->id)->update(['accounting_period_id' => $october->id]);
+
+        $octOtherReceipts = cashflowJournal($this, '2026-10-13', [
+            [$this->cash, '8000.0000', '0'],
+            [$this->bank, '12000.0000', '0'],
+            [$this->income, '0', '10000.0000'],
+            [$dayProgIncome, '0', '5000.0000'],
+            [$donationsIncome, '0', '5000.0000'],
+        ]);
+        DB::table('journal_entries')->where('id', $octOtherReceipts->id)->update(['accounting_period_id' => $october->id]);
+
+        $octPayments = cashflowJournal($this, '2026-10-27', [
+            [$this->payable, '3200.0000', '0'],
+            [$this->rent, '500.0000', '0'],
+            [$staffAdvance, '100.0000', '0'],
+            [$this->cash, '0', '2200.0000'],
+            [$pettyCash, '0', '500.0000'],
+            [$this->bank, '0', '1100.0000'],
+        ]);
+        DB::table('journal_entries')->where('id', $octPayments->id)->update(['accounting_period_id' => $october->id]);
+
+        foreach (['500.0000', '100.0000', '100.0000'] as $transferAmt) {
+            $tr = cashflowJournal($this, '2026-10-27', [[$pettyCash, $transferAmt, '0'], [$this->bank, '0', $transferAmt]]);
+            DB::table('journal_entries')->where('id', $tr->id)->update(['accounting_period_id' => $october->id]);
+        }
+
+        // 3. November 1-19 movements: Reversal of fee1 (-3,000) + Controlled repost of fee1 (+3,000) on 2026-11-19, plus 10,000 donations/grants inflow and 500 staff advance outflow
+        $this->actingAs($this->admin);
+        app(JournalReversalService::class)->reverse($fee1->fresh(), $november, '2026-11-19', 'UAT fee reversal', $this->admin);
+        $fee1Repost = cashflowJournal($this, '2026-11-19', [[$this->cash, '3000.0000', '0'], [$this->income, '0', '3000.0000']]);
+        DB::table('journal_entries')->where('id', $fee1Repost->id)->update(['accounting_period_id' => $november->id]);
+
+        $nov1to19 = cashflowJournal($this, '2026-11-05', [
+            [$this->bank, '9500.0000', '0'],
+            [$staffAdvance, '500.0000', '0'],
+            [$donationsIncome, '0', '10000.0000'],
+        ]);
+        DB::table('journal_entries')->where('id', $nov1to19->id)->update(['accounting_period_id' => $november->id]);
+
+        // 4. November 30 salary disbursement: 900 outflow
+        $nov30Salary = cashflowJournal($this, '2026-11-30', [[$salariesPayable, '900.0000', '0'], [$this->bank, '0', '900.0000']]);
+        DB::table('journal_entries')->where('id', $nov30Salary->id)->update(['accounting_period_id' => $november->id]);
+
+        // Verify Full Year 2026-01-01..2026-12-31
+        $fullCf = cashflowStatement($this, '2026-01-01', '2026-12-31');
+        $fullRp = cashflowReceipts($this, '2026-01-01', '2026-12-31');
+
+        expect($fullCf['opening'])->toBe('750000.0000')
+            ->and($fullCf['net_change'])->toBe('27800.0000')
+            ->and($fullCf['closing'])->toBe('777800.0000')
+            ->and($fullCf['difference'])->toBe('0.0000')
+            ->and($fullCf['reconciled'])->toBeTrue()
+            ->and($fullCf['transfers'])->toBe(['count' => 3, 'amount' => '700.0000'])
+            ->and($fullRp['opening'])->toBe('750000.0000')
+            ->and($fullRp['total_receipts'])->toBe('33000.0000')
+            ->and($fullRp['total_payments'])->toBe('5200.0000')
+            ->and($fullRp['net'])->toBe('27800.0000')
+            ->and($fullRp['closing'])->toBe('777800.0000')
+            ->and($fullRp['difference'])->toBe('0.0000')
+            ->and($fullRp['reconciled'])->toBeTrue();
+
+        // Artificial opening-journal counter accounts (113002 Receivable, 311002 Surplus) must be absent from receipts/payments
+        $receiptAccountIds = collect($fullRp['receipts'])->pluck('account.id')->all();
+        $paymentAccountIds = collect($fullRp['payments'])->pluck('account.id')->all();
+        expect($receiptAccountIds)->not->toContain($surplus->id, $this->payable->id, $salariesPayable->id)
+            ->and($paymentAccountIds)->not->toContain($receivable->id);
+
+        // Verify sub-period cutoffs match exact expectations
+        $octRp = cashflowReceipts($this, '2026-10-01', '2026-10-31');
+        expect($octRp['opening'])->toBe('750000.0000')
+            ->and($octRp['total_receipts'])->toBe('23000.0000')
+            ->and($octRp['total_payments'])->toBe('3800.0000')
+            ->and($octRp['closing'])->toBe('769200.0000')
+            ->and($octRp['reconciled'])->toBeTrue();
+
+        $nov19Rp = cashflowReceipts($this, '2026-11-01', '2026-11-19');
+        expect($nov19Rp['opening'])->toBe('769200.0000')
+            ->and($nov19Rp['total_receipts'])->toBe('10000.0000')
+            ->and($nov19Rp['total_payments'])->toBe('500.0000')
+            ->and($nov19Rp['closing'])->toBe('778700.0000')
+            ->and($nov19Rp['reconciled'])->toBeTrue();
+
+        $octNovRp = cashflowReceipts($this, '2026-10-01', '2026-11-30');
+        expect($octNovRp['opening'])->toBe('750000.0000')
+            ->and($octNovRp['total_receipts'])->toBe('33000.0000')
+            ->and($octNovRp['total_payments'])->toBe('5200.0000')
+            ->and($octNovRp['closing'])->toBe('777800.0000')
+            ->and($octNovRp['reconciled'])->toBeTrue();
+    });
+
+    test('normal operational postings on the start boundary date remain counted as period movements and respect branch scoping', function () {
+        $otherCash = Account::factory()->create(['code' => '111009', 'name' => 'Other Branch Cash', 'account_type' => 'asset', 'normal_balance' => 'debit']);
+        FinancialAccount::factory()->create(['type' => 'cash', 'name' => 'Karachi Cash', 'account_id' => $otherCash->id, 'branch_id' => $this->otherBranch->id]);
+
+        $obMain = cashflowJournal($this, '2026-01-01', [[$this->cash, '10000.0000', '0'], [$this->payable, '0', '10000.0000']], $this->branch);
+        DB::table('journal_entries')->where('id', $obMain->id)->update(['source_type' => 'opening_balance']);
+
+        $obOther = cashflowJournal($this, '2026-01-01', [[$otherCash, '25000.0000', '0'], [$this->payable, '0', '25000.0000']], $this->otherBranch);
+        DB::table('journal_entries')->where('id', $obOther->id)->update(['source_type' => 'opening_balance']);
+
+        // Normal operational receipt on the exact same start boundary date (2026-01-01)
+        cashflowJournal($this, '2026-01-01', [[$this->cash, '1500.0000', '0'], [$this->income, '0', '1500.0000']], $this->branch);
+
+        $mainBranchRp = cashflowReceipts($this, '2026-01-01', '2026-01-31');
+        expect($mainBranchRp['opening'])->toBe('10000.0000')
+            ->and($mainBranchRp['total_receipts'])->toBe('1500.0000')
+            ->and($mainBranchRp['total_payments'])->toBe('0.0000')
+            ->and($mainBranchRp['closing'])->toBe('11500.0000')
+            ->and($mainBranchRp['reconciled'])->toBeTrue();
+
+        $consolidatedCf = cashflowStatement($this, '2026-01-01', '2026-01-31', $this->admin, null);
+        expect($consolidatedCf['opening'])->toBe('35000.0000')
+            ->and($consolidatedCf['sections']['operating']['inflows'])->toBe('1500.0000')
+            ->and($consolidatedCf['closing'])->toBe('36500.0000')
+            ->and($consolidatedCf['reconciled'])->toBeTrue();
     });
 });

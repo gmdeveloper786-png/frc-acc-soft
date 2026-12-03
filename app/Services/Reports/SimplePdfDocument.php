@@ -62,10 +62,10 @@ class SimplePdfDocument
         $this->stream .= sprintf("BT /%s %.2F Tf %.2F %.2F Td (%s) Tj ET\n", $bold ? 'F2' : 'F1', $size, $position, $this->cursor, $this->escape($encoded));
     }
 
-    /** Draw a horizontal separator above the current cursor. */
-    public function rule(float $offset = 3): void
+    /** Draw a horizontal separator at or with an offset from the current cursor. */
+    public function rule(float $offset = 0, float $width = 0.5): void
     {
-        $this->stream .= sprintf("0.5 w %.2F %.2F m %.2F %.2F l S\n", self::MARGIN, $this->cursor + $offset, self::PAGE_WIDTH - self::MARGIN, $this->cursor + $offset);
+        $this->stream .= sprintf("%.2F w %.2F %.2F m %.2F %.2F l S\n", $width, self::MARGIN, $this->cursor + $offset, self::PAGE_WIDTH - self::MARGIN, $this->cursor + $offset);
     }
 
     /** Shorten text so it fits the given width. */

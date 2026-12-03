@@ -69,6 +69,8 @@ test('purchase bill create form renders remove line button and dynamic template 
 
     $response->assertOk()
         ->assertSee('Bill lines')
+        ->assertSee('<option value="" disabled selected>Select vendor</option>', false)
+        ->assertSee('<option value="" disabled selected>Select branch</option>', false)
         ->assertSee('data-add-bill-line', false)
         ->assertSee('+ Add line')
         ->assertSee('data-bill-line', false)
@@ -347,4 +349,168 @@ test('editing a draft purchase bill pre-selects the existing line ledger and all
     $response->assertOk()
         ->assertSee('value="'.$this->expense->id.'" selected', false)
         ->assertSee('Existing Line Item');
+});
+
+test('editing a draft bill with null fund displays None / Unassigned and resaving preserves null fund through submit and post', function () {
+    $gen = Fund::query()->firstOrCreate(
+        ['code' => 'GEN'],
+        ['name' => 'General Fund', 'type' => Fund::TYPE_UNRESTRICTED, 'category' => 'general', 'is_active' => true]
+    );
+
+    $capitalAsset = Account::factory()->create([
+        'code' => '12201',
+        'name' => 'Furniture & Fixtures',
+        'account_type' => 'asset',
+        'financial_statement' => 'balance_sheet',
+        'purchase_bill_debit_eligible' => true,
+    ]);
+
+    $service = app(PurchaseBillService::class);
+    $bill = $service->create([
+        'vendor_id' => $this->vendor->id,
+        'branch_id' => $this->branch->id,
+        'payable_account_id' => $this->payable->id,
+        'bill_number' => 'PB-ASSET-PRESERVE-001',
+        'invoice_date' => '2026-01-15',
+        'fund_id' => null,
+        'lines' => [
+            [
+                'account_id' => $capitalAsset->id,
+                'description' => 'Original Furniture Set',
+                'quantity' => '1.0000',
+                'unit_amount' => '60000.0000',
+            ],
+        ],
+    ], $this->maker);
+
+    expect($bill->fund_id)->toBeNull();
+
+    // 1. Check edit screen displays "None / Unassigned" selected and does NOT pre-select GEN
+    $response = $this->get(route('purchase-bills.edit', $bill));
+    $response->assertOk();
+    $content = $response->getContent();
+
+    expect($content)->toContain('<option value="" selected>None / Unassigned (Auto GEN for expenses)</option>')
+        ->and($content)->not->toContain('<option value="'.$gen->id.'" selected>'.$gen->code);
+
+    // 2. User edits description only and resaves draft
+    $updatePayload = [
+        'vendor_id' => $this->vendor->id,
+        'branch_id' => $this->branch->id,
+        'payable_account_id' => $this->payable->id,
+        'bill_number' => 'PB-ASSET-PRESERVE-001',
+        'invoice_date' => '2026-01-15',
+        'fund_id' => '',
+        'expected_updated_at' => $bill->updated_at->format('Y-m-d H:i:s.u'),
+        'lines' => [
+            [
+                'account_id' => $capitalAsset->id,
+                'description' => 'DEMO UAT Office Furniture Set - FA-000001',
+                'quantity' => '1.0000',
+                'unit_amount' => '60000.0000',
+            ],
+        ],
+    ];
+
+    $updateResponse = $this->put(route('purchase-bills.update', $bill), $updatePayload);
+    $updateResponse->assertSessionHasNoErrors();
+
+    $updatedBill = $bill->fresh();
+    expect($updatedBill->fund_id)->toBeNull()
+        ->and($updatedBill->lines->first()->fund_id)->toBeNull()
+        ->and($updatedBill->lines->first()->description)->toBe('DEMO UAT Office Furniture Set - FA-000001');
+
+    // 3. Submit, approve and post - verify posted journal lines retain NULL fund
+    $service->submit($updatedBill, $this->maker);
+    $service->approve($updatedBill->fresh(), $this->approver);
+    $service->post($updatedBill->fresh(), $this->maker);
+
+    $posted = $updatedBill->fresh();
+    expect($posted->fund_id)->toBeNull()
+        ->and($posted->journalEntry)->not->toBeNull();
+
+    $debitLine = $posted->journalEntry->lines->firstWhere('account_id', $capitalAsset->id);
+    $creditLine = $posted->journalEntry->lines->firstWhere('account_id', $this->payable->id);
+
+    expect($debitLine->fund_id)->toBeNull()
+        ->and($debitLine->debit)->toBe('60000.0000')
+        ->and($creditLine->fund_id)->toBeNull()
+        ->and($creditLine->credit)->toBe('60000.0000');
+});
+
+test('editing a draft bill with restricted fund preserves the restricted fund on edit screen, update and post', function () {
+    $restricted = Fund::factory()->create([
+        'code' => 'DNR-UAT1',
+        'name' => 'DEMO UAT Project',
+        'type' => Fund::TYPE_RESTRICTED,
+        'category' => 'donor',
+        'is_active' => true,
+    ]);
+    $restricted->permittedAccounts()->attach($this->expense);
+
+    $service = app(PurchaseBillService::class);
+    $bill = $service->create([
+        'vendor_id' => $this->vendor->id,
+        'branch_id' => $this->branch->id,
+        'payable_account_id' => $this->payable->id,
+        'bill_number' => 'PB-RESTRICTED-PRESERVE',
+        'invoice_date' => '2026-01-15',
+        'fund_id' => $restricted->id,
+        'lines' => [
+            [
+                'account_id' => $this->expense->id,
+                'description' => 'Project materials',
+                'quantity' => '1.0000',
+                'unit_amount' => '5000.0000',
+            ],
+        ],
+    ], $this->maker);
+
+    expect($bill->fund_id)->toBe($restricted->id);
+
+    // 1. Edit screen displays restricted fund selected
+    $response = $this->get(route('purchase-bills.edit', $bill));
+    $response->assertOk();
+    $content = $response->getContent();
+
+    expect($content)->toContain('<option value="'.$restricted->id.'" selected>');
+
+    // 2. Resave draft without changing fund
+    $updatePayload = [
+        'vendor_id' => $this->vendor->id,
+        'branch_id' => $this->branch->id,
+        'payable_account_id' => $this->payable->id,
+        'bill_number' => 'PB-RESTRICTED-PRESERVE',
+        'invoice_date' => '2026-01-15',
+        'fund_id' => (string) $restricted->id,
+        'expected_updated_at' => $bill->updated_at->format('Y-m-d H:i:s.u'),
+        'lines' => [
+            [
+                'account_id' => $this->expense->id,
+                'description' => 'Updated Project materials',
+                'quantity' => '1.0000',
+                'unit_amount' => '5000.0000',
+            ],
+        ],
+    ];
+
+    $updateResponse = $this->put(route('purchase-bills.update', $bill), $updatePayload);
+    $updateResponse->assertSessionHasNoErrors();
+
+    $updatedBill = $bill->fresh();
+    expect($updatedBill->fund_id)->toBe($restricted->id);
+
+    // 3. Submit, approve and post
+    $service->submit($updatedBill, $this->maker);
+    $service->approve($updatedBill->fresh(), $this->approver);
+    $service->post($updatedBill->fresh(), $this->maker);
+
+    $posted = $updatedBill->fresh();
+    expect($posted->fund_id)->toBe($restricted->id);
+
+    $debitLine = $posted->journalEntry->lines->firstWhere('account_id', $this->expense->id);
+    $creditLine = $posted->journalEntry->lines->firstWhere('account_id', $this->payable->id);
+
+    expect($debitLine->fund_id)->toBe($restricted->id)
+        ->and($creditLine->fund_id)->toBeNull();
 });

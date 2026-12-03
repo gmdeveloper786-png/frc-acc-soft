@@ -23,8 +23,11 @@
         <button class="btn btn-primary">Filter</button>
         <a class="btn btn-outline-primary" href="{{ route('cash-flow.classification.index') }}">Reset</a>
     </form>
+    @php
+        $canManageClassification = auth()->user()?->can('cash_flow.manage_classification') && auth()->user()?->can('branches.view_all');
+    @endphp
     <div class="table-responsive"><table class="table accounting-table">
-        <thead><tr><th>Ledger</th><th>Account type</th><th>Classification</th><th>Last changed</th>@can('cash_flow.manage_classification')<th>Set activity</th>@endcan</tr></thead>
+        <thead><tr><th>Ledger</th><th>Account type</th><th>Classification</th><th>Last changed</th>@if($canManageClassification)<th>Set activity</th>@endif</tr></thead>
         <tbody>
         @forelse($ledgers as $ledger)
             @php $classification = $classifications->get($ledger->id); @endphp
@@ -33,7 +36,7 @@
                 <td>{{ ucfirst($ledger->account_type->value) }}</td>
                 <td>@if($classification)<span class="status-badge success">{{ $classification->activity->label() }}</span>@else<span class="status-badge pending">Unclassified</span>@endif</td>
                 <td>@if($classification){{ $classification->updated_at->format('d M Y H:i') }}<span class="table-subtext">{{ $classification->updater?->name ?? 'Unknown user' }}</span>@else<span class="table-subtext">Never classified</span>@endif</td>
-                @can('cash_flow.manage_classification')
+                @if($canManageClassification)
                 <td>
                     <form class="d-flex gap-2" method="POST" action="{{ route('cash-flow.classification.update', $ledger) }}" data-submit-once>
                         @csrf @method('PUT')
@@ -44,7 +47,7 @@
                         <button class="btn btn-sm btn-primary" data-confirm="Save the cash-flow classification of {{ $ledger->code }}?">Save</button>
                     </form>
                 </td>
-                @endcan
+                @endif
             </tr>
         @empty
             <tr><td colspan="5"><x-empty-state title="No ledgers match" description="No active postable ledger matches the current filters. Cash, bank and petty cash ledgers are never listed because they are the cash position itself." /></td></tr>

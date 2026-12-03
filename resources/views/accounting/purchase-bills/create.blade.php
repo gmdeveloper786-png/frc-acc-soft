@@ -1,6 +1,8 @@
 @php
     $currentBill = $purchaseBill ?? null;
     $editing = $currentBill !== null;
+    $selectedVendorId = old('vendor_id', $currentBill?->vendor_id);
+    $selectedBranchId = old('branch_id', $currentBill?->branch_id);
     $billLines = old('lines', $editing
         ? $currentBill->lines->map(fn ($line) => ['purchase_order_line_id' => $line->purchase_order_line_id, 'account_id' => $line->account_id, 'description' => $line->description, 'quantity' => $line->quantity, 'unit_amount' => $line->unit_amount, 'remaining' => null])->all()
         : ($order
@@ -51,8 +53,8 @@
     <input type="hidden" name="branch_id" value="{{ $order->branch_id }}">
 @endif
 <div class="row g-3">
-    <div class="col-md-4"><label class="form-label">Vendor</label>@if($order)<input class="form-control" value="{{ $order->vendor->name }}" disabled>@else<select class="form-select" name="vendor_id" required>@foreach($vendors as $vendor)<option value="{{ $vendor->id }}" @selected(old('vendor_id', $currentBill?->vendor_id) == $vendor->id)>{{ $vendor->name }}</option>@endforeach</select>@endif</div>
-    <div class="col-md-4"><label class="form-label">Branch</label>@if($order)<input class="form-control" value="{{ $order->branch->name }}" disabled>@else<select class="form-select" name="branch_id" required>@foreach($branches as $branch)<option value="{{ $branch->id }}" @selected(old('branch_id', $currentBill?->branch_id) == $branch->id)>{{ $branch->name }}</option>@endforeach</select>@endif</div>
+    <div class="col-md-4"><label class="form-label">Vendor</label>@if($order)<input class="form-control" value="{{ $order->vendor->name }}" disabled>@else<select class="form-select @error('vendor_id') is-invalid @enderror" name="vendor_id" required><option value="" disabled @selected(empty($selectedVendorId))>Select vendor</option>@foreach($vendors as $vendor)<option value="{{ $vendor->id }}" @selected((string) $selectedVendorId === (string) $vendor->id)>{{ $vendor->name }}</option>@endforeach</select>@error('vendor_id')<div class="invalid-feedback">{{ $message }}</div>@enderror @endif</div>
+    <div class="col-md-4"><label class="form-label">Branch</label>@if($order)<input class="form-control" value="{{ $order->branch->name }}" disabled>@else<select class="form-select @error('branch_id') is-invalid @enderror" name="branch_id" required><option value="" disabled @selected(empty($selectedBranchId))>Select branch</option>@foreach($branches as $branch)<option value="{{ $branch->id }}" @selected((string) $selectedBranchId === (string) $branch->id)>{{ $branch->name }}</option>@endforeach</select>@error('branch_id')<div class="invalid-feedback">{{ $message }}</div>@enderror @endif</div>
     <div class="col-md-4"><label class="form-label">Bill number</label><input class="form-control @error('bill_number') is-invalid @enderror" name="bill_number" value="{{ old('bill_number', $currentBill?->bill_number) }}" required>@error('bill_number')<div class="invalid-feedback">{{ $message }}</div>@enderror</div>
     <div class="col-md-4"><label class="form-label">Invoice date</label><input class="form-control" type="date" name="invoice_date" value="{{ old('invoice_date', $currentBill?->invoice_date?->toDateString()) }}" required></div>
     <div class="col-md-4"><label class="form-label">Due date</label><input class="form-control" type="date" name="due_date" value="{{ old('due_date', $currentBill?->due_date?->toDateString()) }}"></div>
@@ -60,12 +62,14 @@
     <div class="col-md-4">
         <label class="form-label">Fund</label>
         @php
-            $defaultPBId = old('fund_id', $currentBill?->fund_id ?? $funds->firstWhere('code', 'GEN')?->id);
+            $defaultPBId = session()->hasOldInput()
+                ? old('fund_id')
+                : ($editing ? $currentBill->fund_id : $funds->firstWhere('code', 'GEN')?->id);
         @endphp
         <select class="form-select @error('fund_id') is-invalid @enderror" name="fund_id">
-            <option value="">None / Unassigned (Auto GEN for expenses)</option>
+            <option value="" @selected(empty($defaultPBId))>None / Unassigned (Auto GEN for expenses)</option>
             @foreach($funds as $fund)
-                <option value="{{ $fund->id }}" @selected($defaultPBId == $fund->id)>{{ $fund->code }} — {{ $fund->name }} ({{ $fund->type }})</option>
+                <option value="{{ $fund->id }}" @selected(!empty($defaultPBId) && (string)$defaultPBId === (string)$fund->id)>{{ $fund->code }} — {{ $fund->name }} ({{ $fund->type }})</option>
             @endforeach
         </select>
         @error('fund_id')<div class="invalid-feedback">{{ $message }}</div>@enderror

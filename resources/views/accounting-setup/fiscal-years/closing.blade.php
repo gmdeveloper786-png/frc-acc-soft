@@ -44,7 +44,7 @@
         <div class="col-md-3 d-flex align-items-end"><button class="btn btn-primary w-100">Post closing entries</button></div>
     </form>
 </section>
-@elseif(! $preview['can_post'])
+@elseif(! ($preview['has_post_permission'] ?? $preview['can_post']))
 <div class="alert alert-info">Posting the closing needs the fiscal year close, journal post and all-branches permissions.</div>
 @endif
 

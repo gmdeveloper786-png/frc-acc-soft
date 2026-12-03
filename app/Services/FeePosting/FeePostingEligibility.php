@@ -17,6 +17,7 @@ use App\Services\AccountingDecimal;
 use App\Services\AccountMappingService;
 use App\Services\BranchAccess;
 use Brick\Math\BigDecimal;
+use Illuminate\Support\Carbon;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -37,7 +38,7 @@ class FeePostingEligibility
     ) {}
 
     /** Check a payment and, when eligible, build its exact journal. */
-    public function forPayment(FrcPayment $payment, User $actor): FeePostingPlan
+    public function forPayment(FrcPayment $payment, User $actor, ?string $repostEffectiveDate = null): FeePostingPlan
     {
         $basis = $this->settings->basis();
         $reasons = $this->policyReasons($basis);
@@ -70,9 +71,30 @@ class FeePostingEligibility
         }
 
         $date = $payment->payment_date?->toDateString();
+        if ($repostEffectiveDate !== null && $repostEffectiveDate !== '') {
+            if (! $this->hasReversedPosting($payment)) {
+                $reasons['repost_date_not_allowed'] = 'A repost effective date is only permitted for payments that have a previously reversed posting.';
+            } else {
+                $parsed = Carbon::createFromFormat('Y-m-d', $repostEffectiveDate);
+                if (! $parsed || $parsed->format('Y-m-d') !== $repostEffectiveDate) {
+                    $reasons['invalid_repost_date'] = 'The repost effective date must be a valid YYYY-MM-DD date.';
+                } else {
+                    $today = Carbon::today()->toDateString();
+                    if ($repostEffectiveDate > $today) {
+                        $reasons['future_repost_date'] = "The repost effective date ({$repostEffectiveDate}) cannot be after the current date ({$today}).";
+                    }
+                    $latestReversalDate = $this->latestReversalDate($payment);
+                    if ($latestReversalDate !== null && $repostEffectiveDate < $latestReversalDate) {
+                        $reasons['repost_before_reversal'] = "The repost effective date ({$repostEffectiveDate}) cannot be earlier than the latest reversal journal date ({$latestReversalDate}).";
+                    }
+                    $date = $repostEffectiveDate;
+                }
+            }
+        }
+
         $period = $date ? $this->openPeriodFor($date) : null;
         if (! $period) {
-            $reasons['period_closed'] = 'No open fiscal year and accounting period contains the payment date '.($date ?? '(none)').'.';
+            $reasons['period_closed'] = 'No open fiscal year and accounting period contains the accounting date '.($date ?? '(none)').'.';
         }
         $reasons += $this->actorReasons($actor, $payment->branch_id);
 
@@ -179,6 +201,35 @@ class FeePostingEligibility
         $reversed = FrcFeePosting::query()->where('frc_payment_id', $payment->id)->where('kind', 'payment')->where('status', 'reversed')->count();
 
         return 'frc_payment:'.$payment->frc_payment_id.($reversed > 0 ? ':r'.$reversed : '');
+    }
+
+    public function hasReversedPosting(FrcPayment $payment): bool
+    {
+        return $payment->postings()->where('kind', 'payment')->where('status', 'reversed')->exists();
+    }
+
+    /** Latest reversal journal transaction date for a previously reversed payment. */
+    public function latestReversalDate(FrcPayment $payment): ?string
+    {
+        $date = FrcFeePosting::query()
+            ->join('journal_entries', 'journal_entries.id', '=', 'frc_fee_postings.reversal_journal_entry_id')
+            ->where('frc_fee_postings.kind', 'payment')
+            ->where('frc_fee_postings.frc_payment_id', $payment->id)
+            ->where('frc_fee_postings.status', 'reversed')
+            ->max('journal_entries.transaction_date');
+
+        return $date ? Carbon::parse($date)->toDateString() : null;
+    }
+
+    /** Default effective date for reposting a reversed payment, if valid today and in an open period. */
+    public function defaultRepostEffectiveDate(FrcPayment $payment): ?string
+    {
+        $latest = $this->latestReversalDate($payment);
+        if ($latest === null || $latest > Carbon::today()->toDateString()) {
+            return null;
+        }
+
+        return $this->openPeriodFor($latest) ? $latest : null;
     }
 
     public function openPeriodFor(string $date): ?AccountingPeriod

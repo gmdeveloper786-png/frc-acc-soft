@@ -11,6 +11,7 @@ use App\Services\BranchAccess;
 use Brick\Math\BigDecimal;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Carbon;
 
 /**
  * Read-only previews: which records would post, with their exact journal
@@ -36,11 +37,52 @@ class FeePostingPreview
             ->orderBy('payment_date')->orderBy('id');
         $records = $this->scope($query, $actor)->paginate(50)->withQueryString();
         $plans = [];
+        $repostByPayment = [];
+        $hasEligibleReversed = false;
+        $hasEligibleFirstTime = false;
+        $minRepostDate = null;
+        $defaultRepostDate = null;
+
         foreach ($records as $payment) {
-            $plans[$payment->id] = $this->eligibility->forPayment($payment, $actor);
+            $isReversed = $this->eligibility->hasReversedPosting($payment);
+            $latestReversalDate = $isReversed ? $this->eligibility->latestReversalDate($payment) : null;
+            $validDefaultDate = $isReversed ? $this->eligibility->defaultRepostEffectiveDate($payment) : null;
+
+            $plan = $this->eligibility->forPayment($payment, $actor, $validDefaultDate);
+            $plans[$payment->id] = $plan;
+            $repostByPayment[$payment->id] = [
+                'is_reversed' => $isReversed,
+                'latest_reversal_date' => $latestReversalDate,
+            ];
+
+            if ($plan->eligible()) {
+                if ($isReversed) {
+                    $hasEligibleReversed = true;
+                    if ($latestReversalDate !== null && ($minRepostDate === null || $latestReversalDate > $minRepostDate)) {
+                        $minRepostDate = $latestReversalDate;
+                    }
+                    if ($validDefaultDate !== null && ($defaultRepostDate === null || $validDefaultDate > $defaultRepostDate)) {
+                        $defaultRepostDate = $validDefaultDate;
+                    }
+                } else {
+                    $hasEligibleFirstTime = true;
+                }
+            }
         }
 
-        return ['records' => $records, 'plans' => $plans, 'totals' => $this->totals($plans, $records->getCollection()->pluck('amount', 'id')->all())];
+        return [
+            'records' => $records,
+            'plans' => $plans,
+            'totals' => $this->totals($plans, $records->getCollection()->pluck('amount', 'id')->all()),
+            'repost' => [
+                'has_eligible_reversed' => $hasEligibleReversed,
+                'has_eligible_first_time' => $hasEligibleFirstTime,
+                'default_date' => $defaultRepostDate,
+                'min_date' => $minRepostDate,
+                'max_date' => Carbon::today()->toDateString(),
+                'by_payment' => $repostByPayment,
+            ],
+        ];
     }
 
     /**

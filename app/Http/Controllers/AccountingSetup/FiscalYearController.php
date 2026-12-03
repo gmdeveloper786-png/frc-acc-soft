@@ -42,11 +42,15 @@ class FiscalYearController extends Controller
     /**
      * Display the specified resource.
      */
-    public function show(FiscalYear $fiscalYear): View
+    public function show(FiscalYear $fiscalYear, FiscalYearService $service): View
     {
         $fiscalYear->load(['periods.locker', 'creator', 'closer']);
+        $user = request()->user();
+        $hasClosePermission = $user !== null && $service->canClose($user);
+        $closeBlockers = $fiscalYear->status->value === 'open' ? $service->closeBlockers($fiscalYear) : [];
+        $canCloseYear = $hasClosePermission && $closeBlockers === [];
 
-        return view('accounting-setup.fiscal-years.show', compact('fiscalYear'));
+        return view('accounting-setup.fiscal-years.show', compact('fiscalYear', 'hasClosePermission', 'closeBlockers', 'canCloseYear'));
     }
 
     /**

@@ -2,10 +2,12 @@
 
 namespace App\Http\Controllers\Assets;
 
+use App\Enums\DepreciationRunStatus;
 use App\Enums\FixedAssetStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\SaveFixedAssetRequest;
 use App\Models\AssetCategory;
+use App\Models\DepreciationRunLine;
 use App\Models\FixedAsset;
 use App\Models\FixedAssetDocument;
 use App\Models\PurchaseBill;
@@ -15,8 +17,10 @@ use App\Services\Assets\AssetPolicy;
 use App\Services\Assets\FixedAssetService;
 use App\Services\BranchAccess;
 use Brick\Math\BigDecimal;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\View\View;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -107,33 +111,76 @@ class FixedAssetController extends Controller
         return Storage::disk($document->disk)->download($document->path, $document->original_name);
     }
 
-    /** Print-friendly asset register: cost, accumulated depreciation and net book value per branch. */
+    /** Print-friendly asset register: cost, accumulated depreciation and net book value per branch as of a cutoff date. */
     public function register(Request $request, BranchAccess $access, AssetPolicy $policy): View
     {
+        $validated = $request->validate([
+            'branch_id' => ['nullable', 'integer'],
+            'category_id' => ['nullable', 'integer'],
+            'include_retired' => ['nullable', 'boolean'],
+            'as_of' => ['nullable', 'date'],
+        ]);
+
         $branches = $access->scope($request->user())->orderBy('name')->get();
         $selected = $request->filled('branch_id') ? $branches->firstWhere('id', $request->integer('branch_id')) : null;
         abort_if($request->filled('branch_id') && ! $selected, 403);
         $statuses = $request->boolean('include_retired') ? [FixedAssetStatus::Active, FixedAssetStatus::FullyDepreciated, FixedAssetStatus::Retired] : [FixedAssetStatus::Active, FixedAssetStatus::FullyDepreciated];
+        $asOf = filled($validated['as_of'] ?? null) ? CarbonImmutable::parse($validated['as_of'])->startOfDay() : CarbonImmutable::today();
 
-        $assets = FixedAsset::query()->with(['category', 'branch', 'postedLines'])
+        $assets = FixedAsset::query()->with(['category', 'branch'])
             ->whereIn('branch_id', $selected ? [$selected->id] : $branches->pluck('id'))
             ->whereIn('status', array_map(fn (FixedAssetStatus $status): string => $status->value, $statuses))
+            ->whereDate('acquisition_date', '<=', $asOf->toDateString())
             ->when($request->filled('category_id'), fn ($query) => $query->where('category_id', $request->integer('category_id')))
             ->orderBy('branch_id')->orderBy('asset_code')->get();
 
-        $zero = BigDecimal::zero()->toScale(4);
-        $groups = $assets->groupBy('branch_id')->map(function ($branchAssets) use ($zero): array {
-            $rows = $branchAssets->map(function (FixedAsset $asset): array {
-                $accumulated = $asset->accumulatedDepreciation();
+        $cutoff = $asOf->toDateString();
+        $postedDepreciation = DB::table('depreciation_run_lines as line')
+            ->join('depreciation_runs as run', 'run.id', '=', 'line.depreciation_run_id')
+            ->join('accounting_periods as period', 'period.id', '=', 'line.accounting_period_id')
+            ->leftJoin('journal_entries as je', 'je.id', '=', 'run.journal_entry_id')
+            ->where('line.active_key', DepreciationRunLine::ACTIVE)
+            ->where('run.status', DepreciationRunStatus::Posted->value)
+            ->whereIn('line.fixed_asset_id', $assets->pluck('id'))
+            ->whereDate(DB::raw('COALESCE(je.transaction_date, period.end_date)'), '<=', $cutoff)
+            ->groupBy('line.fixed_asset_id')
+            ->selectRaw('line.fixed_asset_id, SUM(line.depreciation_amount) as total_depreciation')
+            ->pluck('total_depreciation', 'fixed_asset_id');
 
-                return ['asset' => $asset, 'cost' => $asset->acquisition_cost, 'accumulated' => $accumulated, 'net_book_value' => AccountingDecimal::string(AccountingDecimal::of($asset->acquisition_cost)->minus(AccountingDecimal::of($accumulated)))];
+        $zero = BigDecimal::zero()->toScale(4);
+        $groups = $assets->groupBy('branch_id')->map(function ($branchAssets) use ($zero, $postedDepreciation): array {
+            $rows = $branchAssets->map(function (FixedAsset $asset) use ($postedDepreciation): array {
+                $posted = $postedDepreciation[$asset->id] ?? '0.0000';
+                $accumulated = AccountingDecimal::string(
+                    AccountingDecimal::of($asset->opening_accumulated_depreciation)
+                        ->plus(AccountingDecimal::of((string) $posted))
+                );
+
+                return [
+                    'asset' => $asset,
+                    'cost' => $asset->acquisition_cost,
+                    'accumulated' => $accumulated,
+                    'net_book_value' => AccountingDecimal::string(AccountingDecimal::of($asset->acquisition_cost)->minus(AccountingDecimal::of($accumulated))),
+                ];
             });
             $sum = fn (string $key): string => AccountingDecimal::string($rows->reduce(fn (BigDecimal $carry, array $row): BigDecimal => $carry->plus(AccountingDecimal::of($row[$key])), $zero));
 
-            return ['branch' => $branchAssets->first()->branch, 'rows' => $rows, 'cost' => $sum('cost'), 'accumulated' => $sum('accumulated'), 'net_book_value' => $sum('net_book_value')];
+            return [
+                'branch' => $branchAssets->first()->branch,
+                'rows' => $rows,
+                'cost' => $sum('cost'),
+                'accumulated' => $sum('accumulated'),
+                'net_book_value' => $sum('net_book_value'),
+            ];
         })->values();
 
-        return view('assets.fixed-assets.register', ['groups' => $groups, 'branches' => $branches, 'categories' => AssetCategory::query()->orderBy('code')->get(), 'policyApproved' => $policy->isApproved()]);
+        return view('assets.fixed-assets.register', [
+            'groups' => $groups,
+            'branches' => $branches,
+            'categories' => AssetCategory::query()->orderBy('code')->get(),
+            'policyApproved' => $policy->isApproved(),
+            'asOf' => $asOf,
+        ]);
     }
 
     private function guardBranch(Request $request, FixedAsset $asset, BranchAccess $access): void

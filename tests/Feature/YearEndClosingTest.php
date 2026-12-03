@@ -27,13 +27,19 @@ use App\Services\Reports\Statements\IncomeExpenditureStatement;
 use App\Services\Reports\Statements\ServiceAnalysisStatement;
 use App\Services\TrialBalanceService;
 use App\Services\YearEndClosingService;
+use Carbon\CarbonImmutable;
 use Database\Seeders\AppSettingSeeder;
 use Database\Seeders\RolePermissionSeeder;
 use Database\Seeders\VoucherTypeSeeder;
+use Illuminate\Support\Carbon;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
 beforeEach(function () {
+    $testNow = '2027-01-01 09:00:00';
+    Carbon::setTestNow(Carbon::parse($testNow, config('app.timezone')));
+    CarbonImmutable::setTestNow(CarbonImmutable::parse($testNow, config('app.timezone')));
+
     $this->seed([RolePermissionSeeder::class, VoucherTypeSeeder::class]);
     $this->admin = User::factory()->administrator()->create();
     $this->admin->assignRole(SystemRole::Administrator->value);
@@ -57,6 +63,11 @@ beforeEach(function () {
     yecPost($this, $this->branchA, '2026-01-20', [[$this->rent, '300', '0'], [$this->cash, '0', '300']]);
     yecPost($this, $this->branchB, '2026-01-12', [[$this->cash, '200', '0'], [$this->donationIncome, '0', '200']]);
     yecPost($this, $this->branchB, '2026-12-05', [[$this->rent, '500', '0'], [$this->cash, '0', '500']]);
+});
+
+afterEach(function () {
+    Carbon::setTestNow();
+    CarbonImmutable::setTestNow();
 });
 
 /** @param list<array{0: Account, 1: string, 2: string}> $lines */
@@ -235,6 +246,9 @@ test('fiscal year close is refused until the closing is posted and allowed after
 });
 
 test('a fiscal year without income or expense activity can still be closed', function () {
+    Carbon::setTestNow(Carbon::parse('2031-01-01 09:00:00', config('app.timezone')));
+    CarbonImmutable::setTestNow(CarbonImmutable::parse('2031-01-01 09:00:00', config('app.timezone')));
+
     $empty = FiscalYear::factory()->create(['name' => 'FY 2030', 'start_date' => '2030-01-01', 'end_date' => '2030-12-31', 'status' => FiscalYearStatus::Open]);
     AccountingPeriod::factory()->create(['fiscal_year_id' => $empty->id, 'start_date' => '2030-12-01', 'end_date' => '2030-12-31', 'status' => AccountingPeriodStatus::Closed]);
 
@@ -395,4 +409,149 @@ test('balance sheet stays balanced after closing with the surplus in the mapped 
         ->and($after['total_equity_with_surplus'])->toBe($before['total_equity_with_surplus'])
         ->and($after['total_assets'])->toBe($before['total_assets'])
         ->and($surplusRow['balance'])->toBe($before['unclosed_surplus']);
+});
+
+test('premature year-end closing and fiscal year close are blocked on 2026-12-02 and 2026-12-31 under complete-day policy and allowed on 2027-01-01', function () {
+    yecMapSurplus($this);
+    $closingService = app(YearEndClosingService::class);
+    $fyService = app(FiscalYearService::class);
+
+    foreach (['2026-12-02 18:00:00', '2026-12-31 23:59:00'] as $prematureDate) {
+        Carbon::setTestNow(Carbon::parse($prematureDate, config('app.timezone')));
+        CarbonImmutable::setTestNow(CarbonImmutable::parse($prematureDate, config('app.timezone')));
+
+        $preview = $closingService->preview($this->year, $this->admin);
+        expect($preview['can_post'])->toBeFalse()
+            ->and($preview['has_post_permission'])->toBeTrue()
+            ->and(implode(' ', $preview['blockers']))->toContain('01 Jan 2027');
+
+        // Preview GET remains read-only and hides Post closing entries button without showing a misleading permission error
+        $this->get(route('fiscal-years.closing', $this->year))
+            ->assertOk()
+            ->assertSee('01 Jan 2027')
+            ->assertDontSee('Post closing entries')
+            ->assertDontSee('Posting the closing needs the fiscal year close');
+
+        // Direct POST is rejected by backend
+        $this->from(route('fiscal-years.closing', $this->year))
+            ->post(route('fiscal-years.closing.store', $this->year), ['reason' => 'Premature closing attempt test'])
+            ->assertRedirect(route('fiscal-years.closing', $this->year))
+            ->assertSessionHasErrors('closing');
+
+        expect(fn () => $closingService->post($this->year, $this->admin, 'Premature closing attempt'))
+            ->toThrow(ValidationException::class, '01 Jan 2027');
+
+        expect(JournalEntry::query()->where('source_type', 'year_end_closing')->exists())->toBeFalse();
+
+        // Direct FiscalYearService::close() is also rejected before end_date completes
+        expect(fn () => $fyService->close($this->year, $this->admin))
+            ->toThrow(ValidationException::class, '01 Jan 2027');
+    }
+
+    // On 2027-01-01, complete-day cutoff has passed: closing is allowed and posts balanced journals
+    Carbon::setTestNow(Carbon::parse('2027-01-01 00:05:00', config('app.timezone')));
+    CarbonImmutable::setTestNow(CarbonImmutable::parse('2027-01-01 00:05:00', config('app.timezone')));
+
+    $readyPreview = $closingService->preview($this->year, $this->admin);
+    expect($readyPreview['can_post'])->toBeTrue()
+        ->and($readyPreview['blockers'])->toBe([]);
+
+    $this->get(route('fiscal-years.closing', $this->year))
+        ->assertOk()
+        ->assertSee('Post closing entries');
+
+    $journals = $closingService->post($this->year, $this->admin, 'Valid post-year-end closing');
+    expect($journals)->toHaveCount(2)
+        ->and($closingService->hasUnclosedBalance($this->year))->toBeFalse();
+
+    $this->year->periods()->update(['status' => AccountingPeriodStatus::Closed->value]);
+    $fyService->close($this->year, $this->admin);
+    expect($this->year->refresh()->status)->toBe(FiscalYearStatus::Closed);
+});
+
+test('close year button on fiscal year show respects cutoff, prerequisites, and both permissions', function () {
+    yecMapSurplus($this);
+    $closingService = app(YearEndClosingService::class);
+
+    // 1. On 2026-12-02 and 2026-12-31: Close year button is hidden, Year-end closing link remains available, direct POST rejected
+    foreach (['2026-12-02 18:00:00', '2026-12-31 23:59:00'] as $premature) {
+        Carbon::setTestNow(Carbon::parse($premature, config('app.timezone')));
+        CarbonImmutable::setTestNow(CarbonImmutable::parse($premature, config('app.timezone')));
+
+        $this->get(route('fiscal-years.show', $this->year))
+            ->assertOk()
+            ->assertSee('Year-end closing')
+            ->assertSee('cannot be closed before 01 Jan 2027')
+            ->assertDontSee('Close year');
+
+        $this->from(route('fiscal-years.show', $this->year))
+            ->post(route('fiscal-years.close', $this->year))
+            ->assertRedirect(route('fiscal-years.show', $this->year))
+            ->assertSessionHasErrors('end_date');
+    }
+
+    // 2. On 2027-01-01: still hidden while I&E unclosed or periods remain open
+    Carbon::setTestNow(Carbon::parse('2027-01-01 09:00:00', config('app.timezone')));
+    CarbonImmutable::setTestNow(CarbonImmutable::parse('2027-01-01 09:00:00', config('app.timezone')));
+
+    $this->get(route('fiscal-years.show', $this->year))
+        ->assertOk()
+        ->assertSee('Post the year-end closing entry before closing the fiscal year.')
+        ->assertSee('Close every accounting period before closing the fiscal year.')
+        ->assertDontSee('Close year');
+
+    $closingService->post($this->year, $this->admin, 'Close I&E for FY 2026');
+
+    // Still hidden while periods are open
+    $this->get(route('fiscal-years.show', $this->year))
+        ->assertOk()
+        ->assertSee('Close every accounting period before closing the fiscal year.')
+        ->assertDontSee('Close year');
+
+    // Close all periods
+    $this->year->periods()->update(['status' => AccountingPeriodStatus::Closed->value]);
+
+    // User with fiscal_years.close but WITHOUT branches.view_all (Director) cannot see or trigger Close year
+    $director = User::factory()->create();
+    $director->assignRole(SystemRole::Director->value);
+    $this->actingAs($director)->get(route('fiscal-years.show', $this->year))
+        ->assertOk()
+        ->assertDontSee('Close year');
+    $this->actingAs($director)->post(route('fiscal-years.close', $this->year))->assertForbidden();
+
+    // Administrator sees Close year only when cutoff, I&E closing, periods, and permissions are all satisfied
+    $this->actingAs($this->admin)->get(route('fiscal-years.show', $this->year))
+        ->assertOk()
+        ->assertSee('Close year')
+        ->assertSee('Year-end closing');
+
+    $this->post(route('fiscal-years.close', $this->year))->assertRedirect();
+    expect($this->year->refresh()->status)->toBe(FiscalYearStatus::Closed);
+});
+
+test('reopening a closed fiscal year restores open status with audit log and closed year blocks posting even if period is open', function () {
+    Carbon::setTestNow(Carbon::parse('2027-01-01 09:00:00', config('app.timezone')));
+    CarbonImmutable::setTestNow(CarbonImmutable::parse('2027-01-01 09:00:00', config('app.timezone')));
+
+    yecMapSurplus($this);
+    app(YearEndClosingService::class)->post($this->year, $this->admin, 'Annual closing');
+    $this->year->periods()->update(['status' => AccountingPeriodStatus::Closed->value]);
+    app(FiscalYearService::class)->close($this->year, $this->admin);
+
+    // Closed fiscal year blocks posting even if a period inside it is open
+    $this->january->update(['status' => AccountingPeriodStatus::Open]);
+    expect(fn () => yecPost($this, $this->branchA, '2026-01-15', [[$this->cash, '100', '0'], [$this->feeIncome, '0', '100']]))
+        ->toThrow(ValidationException::class);
+
+    // Unauthorized user cannot reopen fiscal year
+    $accountant = User::factory()->create();
+    $accountant->assignRole(SystemRole::Accountant->value);
+    $this->actingAs($accountant)->post(route('fiscal-years.reopen', $this->year))->assertForbidden();
+
+    // Authorized Administrator reopens fiscal year and records audit log
+    $this->actingAs($this->admin)->post(route('fiscal-years.reopen', $this->year))->assertRedirect();
+    expect($this->year->refresh()->status)->toBe(FiscalYearStatus::Open)
+        ->and($this->year->closed_by)->toBeNull()
+        ->and($this->year->closed_at)->toBeNull()
+        ->and(AuditLog::query()->where('event', 'fiscal_year.reopened')->where('auditable_id', $this->year->id)->exists())->toBeTrue();
 });

@@ -252,10 +252,11 @@ class UnifiedPaymentController extends Controller
         return $prefill;
     }
 
-    /** Posted payroll runs of these branches with net salary still unpaid. */
+    /** Posted payroll runs of these branches whose accrual date has arrived and net salary is still unpaid. */
     private function payableRuns(Collection $branchIds, PayrollRunService $payroll): Collection
     {
-        return PayrollRun::query()->with(['branch', 'period'])->whereIn('branch_id', $branchIds)->where('status', PayrollRunStatus::Posted->value)->get()
+        return PayrollRun::query()->with(['branch', 'period', 'journalEntry'])->whereIn('branch_id', $branchIds)->where('status', PayrollRunStatus::Posted->value)->get()
+            ->filter(fn (PayrollRun $run): bool => $payroll->isPaymentAvailable($run))
             ->map(function (PayrollRun $run) use ($payroll): PayrollRun {
                 $run->setAttribute('unpaid_amount', $payroll->outstandingAmount($run));
 

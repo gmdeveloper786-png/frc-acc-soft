@@ -19,9 +19,12 @@ use App\Models\StaffAdvance;
 use App\Models\User;
 use App\Services\AccountingDecimal;
 use App\Services\BranchAccess;
+use App\Services\Payroll\StaffAdvanceRecoveryService;
 use App\Services\Reports\ReportTable;
+use App\Support\AppSettings;
 use Brick\Math\BigDecimal;
 use Brick\Math\RoundingMode;
+use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
@@ -58,7 +61,11 @@ class PayrollReportService
 
     private const HIDDEN = '[hidden]';
 
-    public function __construct(private BranchAccess $branchAccess) {}
+    public function __construct(
+        private BranchAccess $branchAccess,
+        private StaffAdvanceRecoveryService $advanceRecovery,
+        private AppSettings $settings,
+    ) {}
 
     public function canViewSensitive(User $actor): bool
     {
@@ -136,31 +143,40 @@ class PayrollReportService
      */
     private function advancesOutstanding(array $input, array $scope): array
     {
+        $asOf = $this->asOfDate($input) ?? $this->effectiveTodayDate();
         $statuses = [StaffAdvanceStatus::Approved, StaffAdvanceStatus::Active, StaffAdvanceStatus::Settled];
         $selected = is_string($input['status'] ?? null) ? StaffAdvanceStatus::tryFrom($input['status']) : null;
         $selected = in_array($selected, $statuses, true) ? $selected : null;
         $listed = $selected ? [$selected] : [StaffAdvanceStatus::Approved, StaffAdvanceStatus::Active];
         $employees = Employee::query()->whereIn('branch_id', $scope['ids'])->whereHas('staffAdvances')->orderBy('employee_code')->get(['id', 'employee_code', 'name']);
         $filters = [
+            $this->dateFilter('as_of', 'As of date', $asOf),
             $this->filter('status', 'Advance status', $input, ['' => 'Approved and active'] + collect($statuses)->mapWithKeys(fn (StaffAdvanceStatus $status): array => [$status->value => $status->label()])->all()),
             $this->filter('employee_id', 'Employee', $input, ['' => 'All employees'] + $employees->mapWithKeys(fn (Employee $employee): array => [(string) $employee->id => $employee->employee_code.' — '.$employee->name])->all()),
         ];
 
-        $advances = StaffAdvance::query()->with(['employee:id,employee_code,name', 'branch:id,name', 'instalments.period:id,name'])
-            ->whereIn('branch_id', $scope['ids'])->whereIn('status', array_map(fn (StaffAdvanceStatus $status): string => $status->value, $listed))
+        $advances = StaffAdvance::query()->with(['employee:id,employee_code,name', 'branch:id,name', 'disbursement.journalEntry', 'instalments.period:id,name,start_date'])
+            ->whereIn('branch_id', $scope['ids'])
+            ->whereIn('status', [StaffAdvanceStatus::Approved->value, StaffAdvanceStatus::Active->value, StaffAdvanceStatus::Settled->value, StaffAdvanceStatus::Cancelled->value])
             ->when(filled($input['employee_id'] ?? null), fn (Builder $query) => $query->where('employee_id', (int) $input['employee_id']))
             ->orderBy('branch_id')->orderBy('id')->get();
 
+        $snapshots = $this->advanceRecovery->snapshotAsOf($advances, $asOf);
         $zero = BigDecimal::zero()->toScale(4);
         $totals = ['principal' => $zero, 'recovered' => $zero, 'outstanding' => $zero];
         $rows = [];
+        $matchedCount = 0;
         foreach ($advances as $advance) {
-            $open = $advance->instalments->filter(fn ($instalment): bool => AccountingDecimal::of($instalment->outstandingAmount())->isPositive());
+            $snapshot = $snapshots[$advance->id] ?? null;
+            if (! $snapshot || $snapshot['effective_status'] === null || ! in_array($snapshot['effective_status'], $listed, true)) {
+                continue;
+            }
+            $matchedCount++;
             $row = [
                 'reference' => (string) $advance->reference, 'employee_code' => (string) $advance->employee->employee_code, 'employee' => (string) $advance->employee->name,
-                'branch' => (string) $advance->branch->name, 'type' => $advance->type->label(), 'status' => $advance->status->label(),
-                'next_due' => (string) ($open->first()?->period->name ?? '—'), 'open_instalments' => (string) $open->count(),
-                'principal' => AccountingDecimal::string(AccountingDecimal::of($advance->principal_amount)), 'recovered' => $advance->recoveredAmount(), 'outstanding' => $advance->outstandingAmount(),
+                'branch' => (string) $advance->branch->name, 'type' => $advance->type->label(), 'status' => $snapshot['effective_status']->label(),
+                'next_due' => (string) ($snapshot['next_due'] ?? '—'), 'open_instalments' => (string) $snapshot['open_instalments'],
+                'principal' => $snapshot['principal'], 'recovered' => $snapshot['recovered'], 'outstanding' => $snapshot['outstanding'],
             ];
             foreach (array_keys($totals) as $key) {
                 $totals[$key] = $totals[$key]->plus(AccountingDecimal::of($row[$key]));
@@ -168,7 +184,7 @@ class PayrollReportService
             $rows[] = $row;
         }
         if ($rows !== []) {
-            $rows[] = ['reference' => 'Total', 'employee_code' => '', 'employee' => count($advances).' advances', 'branch' => '', 'type' => '', 'status' => '', 'next_due' => '', 'open_instalments' => '', '_style' => 'total',
+            $rows[] = ['reference' => 'Total', 'employee_code' => '', 'employee' => $matchedCount.' advances', 'branch' => '', 'type' => '', 'status' => '', 'next_due' => '', 'open_instalments' => '', '_style' => 'total',
                 ...array_map(fn (BigDecimal $sum): string => AccountingDecimal::string($sum), $totals)];
         }
         $columns = [
@@ -179,8 +195,9 @@ class PayrollReportService
         ];
 
         return ['filters' => $filters, 'table' => new ReportTable(self::REPORTS['advances-outstanding'], $columns, $rows, [
-            'Branch' => $scope['label'], 'Status' => implode(', ', array_map(fn (StaffAdvanceStatus $status): string => $status->label(), $listed)),
-        ], 'Recovered amounts come only from posted payroll runs that deduct the recovery component. Advance and loan rules are not approved; no interest or rule is applied.')];
+            'Branch' => $scope['label'], 'As of date' => CarbonImmutable::parse($asOf)->format('d M Y'),
+            'Status' => implode(', ', array_map(fn (StaffAdvanceStatus $status): string => $status->label(), $listed)),
+        ], 'Balances reflect effective disbursement and recovery journal dates up to the selected As-of Date. Advance and loan rules are not approved; no interest or rule is applied.')];
     }
 
     /**
@@ -329,9 +346,11 @@ class PayrollReportService
      */
     private function accrualSummary(array $input, array $scope, bool $sensitive, ?int $perPage): array
     {
+        $asOf = $this->asOfDate($input);
         $statuses = collect(self::ACCRUED_STATUSES);
-        $filters = [$this->periodFilter($input), $this->statusFilter($input, $statuses)];
-        $base = $this->runs($scope, $input, $statuses)->whereNotNull('payroll_runs.journal_entry_id');
+        $filters = [$this->dateFilter('as_of', 'As of date', $asOf ?? ''), $this->periodFilter($input), $this->statusFilter($input, $statuses)];
+        $base = $this->runs($scope, $input, $statuses)->whereNotNull('payroll_runs.journal_entry_id')
+            ->when($asOf !== null, fn (Builder $query) => $query->whereHas('journalEntry', fn (Builder $journal) => $journal->whereDate('transaction_date', '<=', $asOf)));
         [$runs, $paginator] = $this->fetch((clone $base)->with(['branch', 'period', 'journalEntry:id,voucher_number,transaction_date,status'])
             ->select($sensitive ? ['payroll_runs.*'] : ['payroll_runs.id', 'payroll_runs.branch_id', 'payroll_runs.accounting_period_id', 'payroll_runs.status', 'payroll_runs.journal_entry_id'])
             ->orderByDesc('payroll_runs.accounting_period_id')->orderBy('payroll_runs.branch_id')->orderByDesc('payroll_runs.id'), $perPage);
@@ -356,11 +375,16 @@ class PayrollReportService
                 'payable' => $this->sum($totals->net), 'liabilities' => $this->sum($totals->deductions), '_style' => 'total'];
         }
 
+        $meta = $this->meta($scope, $input, $statuses);
+        if ($asOf !== null) {
+            $meta['As of date'] = CarbonImmutable::parse($asOf)->format('d M Y');
+        }
+
         return ['filters' => $filters, 'paginator' => $paginator, 'table' => new ReportTable(self::REPORTS['accrual-summary'], [
             ['key' => 'period', 'label' => 'Period'], ['key' => 'branch', 'label' => 'Branch'], ['key' => 'run', 'label' => 'Run'], ['key' => 'status', 'label' => 'Run status'],
             ['key' => 'voucher', 'label' => 'Accrual voucher'], ['key' => 'voucher_date', 'label' => 'Voucher date'],
             ...($sensitive ? $this->amountColumns(['expense' => 'Salary expense (posted)', 'payable' => 'Net salary payable', 'liabilities' => 'Deduction liabilities']) : []),
-        ], $rows, $this->meta($scope, $input, $statuses), 'Posted and paid runs only. A reversed run is not an accrual and is listed in the Payroll Run Summary.')];
+        ], $rows, $meta, 'Posted and paid runs only. A reversed run is not an accrual and is listed in the Payroll Run Summary.')];
     }
 
     /**
@@ -374,10 +398,12 @@ class PayrollReportService
      */
     private function paymentStatus(array $input, array $scope, bool $sensitive, ?int $perPage): array
     {
+        $asOf = $this->asOfDate($input);
         $statuses = collect(self::ACCRUED_STATUSES);
-        $filters = [$this->periodFilter($input), $this->statusFilter($input, $statuses)];
+        $filters = [$this->dateFilter('as_of', 'As of date', $asOf ?? ''), $this->periodFilter($input), $this->statusFilter($input, $statuses)];
         $transactionColumns = $sensitive ? 'transaction' : 'transaction:id,type,status,transaction_date,reference_number';
-        $base = $this->runs($scope, $input, $statuses);
+        $base = $this->runs($scope, $input, $statuses)
+            ->when($asOf !== null, fn (Builder $query) => $query->whereHas('journalEntry', fn (Builder $journal) => $journal->whereDate('transaction_date', '<=', $asOf)));
         [$runs, $paginator] = $this->fetch((clone $base)->with(['branch', 'period', 'payments.'.$transactionColumns])
             ->select($sensitive ? ['payroll_runs.*'] : ['payroll_runs.id', 'payroll_runs.branch_id', 'payroll_runs.accounting_period_id', 'payroll_runs.status'])
             ->orderByDesc('payroll_runs.accounting_period_id')->orderBy('payroll_runs.branch_id')->orderByDesc('payroll_runs.id'), $perPage);
@@ -385,11 +411,14 @@ class PayrollReportService
         $zero = BigDecimal::zero()->toScale(4);
         $rows = [];
         foreach ($runs as $run) {
-            $figures = $sensitive ? $this->paymentFigures($run) : [];
+            $figures = $sensitive ? $this->paymentFigures($run, $asOf) : [];
             $rows[] = ['item' => $run->period->name.' — run #'.$run->id, 'branch' => $run->branch->name, 'status' => $run->status->label(), 'reference' => '', 'date' => '',
                 ...($sensitive ? ['net' => (string) $run->net_amount, 'payment' => null, ...array_map(fn (BigDecimal $value): string => AccountingDecimal::string($value), $figures)] : []), '_style' => 'subtotal'];
             foreach ($run->payments as $payment) {
                 $transaction = $payment->transaction;
+                if ($asOf !== null && ($transaction->transaction_date?->toDateString() ?? '') > $asOf) {
+                    continue;
+                }
                 $rows[] = ['item' => 'Payment #'.$transaction->id.' ('.$transaction->type->label().')', 'branch' => '', 'status' => ucfirst($transaction->status->value),
                     'reference' => (string) $transaction->reference_number, 'date' => (string) $transaction->transaction_date?->format('d M Y'),
                     ...($sensitive ? ['net' => null, 'payment' => (string) $transaction->amount, 'paid' => null, 'in_progress' => null, 'outstanding' => null] : []), '_indent' => 1];
@@ -398,11 +427,11 @@ class PayrollReportService
         if ($sensitive && $rows !== []) {
             // Totals cover every run of the selection, not only the page shown.
             $totals = ['net' => $zero, 'paid' => $zero, 'in_progress' => $zero, 'outstanding' => $zero];
-            (clone $base)->with('payments.transaction:id,status,amount')->select(['payroll_runs.id', 'payroll_runs.net_amount'])->orderBy('payroll_runs.id')
-                ->chunk(200, function (Collection $chunk) use (&$totals): void {
+            (clone $base)->with('payments.transaction:id,status,amount,transaction_date')->select(['payroll_runs.id', 'payroll_runs.net_amount'])->orderBy('payroll_runs.id')
+                ->chunk(200, function (Collection $chunk) use (&$totals, $asOf): void {
                     foreach ($chunk as $run) {
                         $totals['net'] = $totals['net']->plus(AccountingDecimal::of($run->net_amount));
-                        foreach ($this->paymentFigures($run) as $key => $value) {
+                        foreach ($this->paymentFigures($run, $asOf) as $key => $value) {
                             $totals[$key] = $totals[$key]->plus($value);
                         }
                     }
@@ -411,11 +440,16 @@ class PayrollReportService
                 'paid' => AccountingDecimal::string($totals['paid']), 'in_progress' => AccountingDecimal::string($totals['in_progress']), 'outstanding' => AccountingDecimal::string($totals['outstanding']), '_style' => 'total'];
         }
 
+        $meta = $this->meta($scope, $input, $statuses);
+        if ($asOf !== null) {
+            $meta['As of date'] = CarbonImmutable::parse($asOf)->format('d M Y');
+        }
+
         return ['filters' => $filters, 'paginator' => $paginator, 'table' => new ReportTable(self::REPORTS['payment-status'], [
             ['key' => 'item', 'label' => 'Run / linked payment'], ['key' => 'branch', 'label' => 'Branch'], ['key' => 'status', 'label' => 'Run status / payment workflow status'],
             ['key' => 'reference', 'label' => 'Reference'], ['key' => 'date', 'label' => 'Payment date'],
             ...($sensitive ? $this->amountColumns(['net' => 'Net salary', 'payment' => 'Payment amount', 'paid' => 'Paid (posted payments)', 'in_progress' => 'In progress (not posted)', 'outstanding' => 'Outstanding (net − paid)']) : []),
-        ], $rows, $this->meta($scope, $input, $statuses), 'Paid counts posted payments only. Rejected and reversed payments are listed with their status and are not counted.')];
+        ], $rows, $meta, 'Paid counts posted payments only. Rejected and reversed payments are listed with their status and are not counted.')];
     }
 
     /**
@@ -606,12 +640,15 @@ class PayrollReportService
      *
      * @return array{paid: BigDecimal, in_progress: BigDecimal, outstanding: BigDecimal}
      */
-    private function paymentFigures(PayrollRun $run): array
+    private function paymentFigures(PayrollRun $run, ?string $asOf = null): array
     {
         $zero = BigDecimal::zero()->toScale(4);
         [$paid, $inProgress] = [$zero, $zero];
         foreach ($run->payments as $payment) {
             /** @var PayrollRunPayment $payment */
+            if ($asOf !== null && ($payment->transaction->transaction_date?->toDateString() ?? '') > $asOf) {
+                continue;
+            }
             $status = $payment->transaction->status;
             if (in_array($status, [OperationalTransactionStatus::Rejected, OperationalTransactionStatus::Reversed, OperationalTransactionStatus::Cancelled], true)) {
                 continue;
@@ -724,11 +761,39 @@ class PayrollReportService
     /**
      * @param  array<string, mixed>  $input
      * @param  array<string, string>  $options
-     * @return array{name: string, label: string, value: string, options: array<string, string>}
+     * @return array{type: string, name: string, label: string, value: string, options: array<string, string>}
      */
     private function filter(string $name, string $label, array $input, array $options): array
     {
-        return ['name' => $name, 'label' => $label, 'value' => is_scalar($input[$name] ?? null) ? (string) $input[$name] : '', 'options' => $options];
+        return ['type' => 'select', 'name' => $name, 'label' => $label, 'value' => is_scalar($input[$name] ?? null) ? (string) $input[$name] : '', 'options' => $options];
+    }
+
+    /** @return array{type: string, name: string, label: string, value: string, options: array<string, string>} */
+    private function dateFilter(string $name, string $label, string $value): array
+    {
+        return ['type' => 'date', 'name' => $name, 'label' => $label, 'value' => $value, 'options' => []];
+    }
+
+    /** @param array<string, mixed> $input */
+    private function asOfDate(array $input): ?string
+    {
+        $raw = $input['as_of'] ?? null;
+        if (! is_scalar($raw) || trim((string) $raw) === '') {
+            return null;
+        }
+
+        try {
+            return CarbonImmutable::createFromFormat('Y-m-d', trim((string) $raw))->toDateString();
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private function effectiveTodayDate(): string
+    {
+        $timezone = $this->settings->string('app.timezone', (string) config('app.timezone', 'Asia/Karachi'));
+
+        return CarbonImmutable::now($timezone)->toDateString();
     }
 
     /** Numbers inside an import message can be salary figures, so they are masked without the sensitive permission. */

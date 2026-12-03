@@ -38,11 +38,13 @@ use App\Services\OperationalTransactionService;
 use App\Services\PettyCash\ImprestLedgerService;
 use App\Support\AppSettings;
 use Brick\Math\BigDecimal;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
+use Throwable;
 
 /**
  * Payroll run workflow: Draft → Validated → Submitted → Approved → Posted → Paid.
@@ -73,6 +75,115 @@ class PayrollRunService
     public function policyApproved(): bool
     {
         return $this->settings->integer(self::POLICY_SETTING, 0) === 1;
+    }
+
+    /** Configured organization timezone used for all payroll cutoff comparisons. */
+    public function appTimezone(): string
+    {
+        return $this->settings->string('app.timezone', (string) config('app.timezone', 'Asia/Karachi'));
+    }
+
+    /** Today's calendar date in the configured application timezone. */
+    public function effectiveTodayDate(): string
+    {
+        return CarbonImmutable::now($this->appTimezone())->toDateString();
+    }
+
+    /** Effective accounting date from which an approved payroll run may post to the GL. */
+    public function postingCutoffDate(PayrollRun $run): CarbonImmutable
+    {
+        $run->loadMissing('period');
+
+        return CarbonImmutable::parse($run->period->end_date->toDateString(), $this->appTimezone())->startOfDay();
+    }
+
+    /** Whether today precedes the effective accounting date (period end date) of this run. */
+    public function isBeforePostingCutoff(PayrollRun $run): bool
+    {
+        $run->loadMissing('period');
+
+        return $this->effectiveTodayDate() < $run->period->end_date->toDateString();
+    }
+
+    /** Reason an approved unposted run cannot currently post, or null if posting is open. */
+    public function postingBlockedReason(PayrollRun $run): ?string
+    {
+        if ($run->status !== PayrollRunStatus::Approved || $run->journal_entry_id !== null) {
+            return null;
+        }
+        if (! $this->policyApproved()) {
+            return 'Posting blocked — payroll policy not approved.';
+        }
+        $run->loadMissing('period.fiscalYear');
+        if ($run->period->status !== AccountingPeriodStatus::Open || $run->period->fiscalYear->status !== FiscalYearStatus::Open) {
+            return 'Posting blocked — the accounting period and its fiscal year must both be open.';
+        }
+        if ($this->isBeforePostingCutoff($run)) {
+            return 'Posting blocked — GL posting for '.$run->period->name.' opens on '.$run->period->end_date->format('d M Y').'.';
+        }
+
+        return null;
+    }
+
+    /** Whether the actor may post this approved payroll run right now. */
+    public function canPost(PayrollRun $run, User $actor): bool
+    {
+        return $run->status === PayrollRunStatus::Approved
+            && $run->journal_entry_id === null
+            && $actor->is_active
+            && $actor->can('payroll.post')
+            && $actor->can('journals.post')
+            && $this->branchAccess->canAccess($actor, $run->branch)
+            && $this->postingBlockedReason($run) === null;
+    }
+
+    /** Whether the actor may reopen an approved, unposted payroll run for final review. */
+    public function canReopenApproved(PayrollRun $run, User $actor): bool
+    {
+        return $run->status === PayrollRunStatus::Approved
+            && $run->journal_entry_id === null
+            && $actor->is_active
+            && ($actor->can('payroll.manage') || $actor->can('payroll.approve'))
+            && $this->branchAccess->canAccess($actor, $run->branch);
+    }
+
+    /** Effective accounting date of this payroll run's accrual journal (or period end date). */
+    public function accrualEffectiveDate(PayrollRun $run): CarbonImmutable
+    {
+        $run->loadMissing(['journalEntry', 'period']);
+        $date = ($run->journalEntry?->transaction_date ?? $run->period->end_date)->toDateString();
+
+        return CarbonImmutable::parse($date, $this->appTimezone())->startOfDay();
+    }
+
+    /** Whether salary payments may currently be created for this run (today >= accrual date). */
+    public function isPaymentAvailable(PayrollRun $run): bool
+    {
+        return $this->effectiveTodayDate() >= $this->accrualEffectiveDate($run)->toDateString();
+    }
+
+    /** Clear user-facing reason salary payment is unavailable before the accrual date, or null. */
+    public function paymentUnavailableReason(PayrollRun $run): ?string
+    {
+        if ($run->status !== PayrollRunStatus::Posted) {
+            return null;
+        }
+        $accrualDate = $this->accrualEffectiveDate($run);
+        if ($this->effectiveTodayDate() < $accrualDate->toDateString()) {
+            return "Salary payment is not available yet. This payroll's accrual date is {$accrualDate->format('d M Y')}. Salary payments can be created on or after that date.";
+        }
+
+        return null;
+    }
+
+    /** Whether the actor may raise a salary payment for this posted run right now. */
+    public function canCreatePayment(PayrollRun $run, User $actor): bool
+    {
+        return $run->status === PayrollRunStatus::Posted
+            && $actor->is_active
+            && $actor->can('payroll.pay')
+            && $this->branchAccess->canAccess($actor, $run->branch)
+            && $this->isPaymentAvailable($run);
     }
 
     /**
@@ -232,6 +343,46 @@ class PayrollRunService
         return $this->transition($run, $actor, [PayrollRunStatus::Validated], PayrollRunStatus::Draft, 'reopened', ['validated_by' => null, 'validated_at' => null]);
     }
 
+    /**
+     * Reopen an approved, unposted run for final review (e.g. before period-end cutoff).
+     * Clears validation, submission and approval metadata so fresh validation and
+     * independent maker-checker approval are required before posting.
+     */
+    public function reopenApproved(PayrollRun $run, string $reason, User $actor): PayrollRun
+    {
+        abort_unless($actor->is_active && ($actor->can('payroll.manage') || $actor->can('payroll.approve')), 403);
+        $reason = trim($reason);
+        if (mb_strlen($reason) < 5 || mb_strlen($reason) > 2000) {
+            throw ValidationException::withMessages(['reason' => 'Reopen reason must be between 5 and 2000 characters.']);
+        }
+
+        return DB::transaction(function () use ($run, $reason, $actor): PayrollRun {
+            $run = $this->lock($run, $actor);
+            if ($run->status !== PayrollRunStatus::Approved || $run->journal_entry_id !== null) {
+                throw ValidationException::withMessages(['status' => 'Only an approved, unposted payroll run can be reopened for final review.']);
+            }
+            $previous = $run->status;
+            $run->update([
+                'status' => PayrollRunStatus::Draft,
+                'validated_by' => null,
+                'validated_at' => null,
+                'submitted_by' => null,
+                'submitted_at' => null,
+                'approved_by' => null,
+                'approved_at' => null,
+                'rejection_reason' => 'Reopened for final review: '.$reason,
+            ]);
+            $this->record($run, 'reopened_for_review', $previous, $actor, $reason);
+            $this->audit->log('payroll.reopened_for_review', $run, [
+                'from_status' => $previous->value,
+                'to_status' => PayrollRunStatus::Draft->value,
+                'reason' => $reason,
+            ], $actor);
+
+            return $run->refresh();
+        }, 3);
+    }
+
     /** Abandon an unsubmitted run. It stays on record but frees its branch and period. */
     public function discard(PayrollRun $run, string $reason, User $actor): PayrollRun
     {
@@ -328,6 +479,11 @@ class PayrollRunService
                 }
             }
             $period = $this->assertOpenPeriod($run->period);
+            if ($this->effectiveTodayDate() < $period->end_date->toDateString()) {
+                throw ValidationException::withMessages([
+                    'cutoff' => "Payroll GL posting for {$period->name} is blocked before its effective accounting date ({$period->end_date->format('d M Y')}).",
+                ]);
+            }
             $this->assertIntegrity($run);
             $entries = $this->accrualEntries($run);
             $this->fundRules->check($entries, fn (int|string $index): string => "accrual.{$index}");
@@ -407,6 +563,26 @@ class PayrollRunService
             if (! $amount->isPositive()) {
                 throw ValidationException::withMessages(['amount' => 'Amount must be greater than zero.']);
             }
+            if ($unavailable = $this->paymentUnavailableReason($run)) {
+                throw ValidationException::withMessages(['transaction_date' => $unavailable]);
+            }
+            try {
+                $paymentDate = CarbonImmutable::parse((string) ($data['transaction_date'] ?? ''), $this->appTimezone())->toDateString();
+            } catch (Throwable) {
+                throw ValidationException::withMessages(['transaction_date' => 'Enter a valid payment date.']);
+            }
+            $today = $this->effectiveTodayDate();
+            if ($paymentDate > $today) {
+                throw ValidationException::withMessages([
+                    'transaction_date' => "Salary payment date cannot be in the future (after {$today}). Record the actual disbursement date.",
+                ]);
+            }
+            $accrualDate = $this->accrualEffectiveDate($run)->toDateString();
+            if ($paymentDate < $accrualDate) {
+                throw ValidationException::withMessages([
+                    'transaction_date' => "Salary payment date cannot be earlier than the payroll accrual date ({$accrualDate}).",
+                ]);
+            }
             // Locking read: a plain read could miss payments committed while this transaction waited for the run.
             $outstanding = AccountingDecimal::of($run->net_amount)->minus($this->sumPayments($run, false, true));
             if ($amount->isGreaterThan($outstanding)) {
@@ -415,7 +591,7 @@ class PayrollRunService
 
             $label = 'Salaries '.$run->period->name.' - '.$run->branch->name;
             $transaction = $this->transactions->create([
-                'type' => $data['type'], 'branch_id' => $run->branch_id, 'transaction_date' => $data['transaction_date'],
+                'type' => $data['type'], 'branch_id' => $run->branch_id, 'transaction_date' => $paymentDate,
                 'amount' => AccountingDecimal::string($amount), 'financial_account_id' => (int) $data['financial_account_id'],
                 'contra_account_id' => $this->mappings->resolve(AccountMappingKey::SalaryPayable)->id,
                 'party_name' => $label, 'narration' => 'Salary payment for payroll run #'.$run->id.' ('.$label.')',
