@@ -32,6 +32,7 @@
 - Public registration is disabled. Authentication must reject inactive users and rate-limit login attempts.
 - Use `Http::fake()` for integration client tests. Tokens remain server-side and must not appear in exceptions or UI.
 - Never run `migrate:fresh`, `db:wipe`, destructive resets, or uncontrolled financial seeders.
+- Whenever any module's UI, workflow, cutoff rule, route, or permission changes, update the matching single-source entry in `config/help_center.php` and run `tests/Feature/HelpCenterTest.php` so the Help Center, contextual `? Help` links, and Local Help Assistant never show stale guidance.
 - Before handoff run Pint, the relevant Pest tests, `php artisan route:list`, and `npm run build`.
 
 ## Token efficiency rules

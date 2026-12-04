@@ -16,10 +16,6 @@
         <aside class="app-sidebar" id="appSidebar" aria-label="Primary navigation">
             <div class="sidebar-brand">
                 <img src="{{ asset($appSettings['logo_path']) }}" alt="{{ $appSettings['organization_name'] }}">
-                <div class="sidebar-brand-copy">
-                    <strong>{{ $appSettings['organization_short_name'] }}</strong>
-                    <span>Accounting</span>
-                </div>
             </div>
 
             <nav class="sidebar-nav">
@@ -29,6 +25,11 @@
                         ?? ($routeTransaction instanceof \App\Models\OperationalTransaction ? $routeTransaction->type->value : null);
                     $activeBookKind = request()->routeIs('reports.books', 'reports.books.export') ? request()->route('kind') : null;
                     $activeRegisterKind = request()->routeIs('reports.registers', 'reports.registers.export') ? request()->route('kind') : null;
+                    $contextualHelp = app(\App\Services\HelpCenterService::class)->resolveForRoute(
+                        request()->route()?->getName(),
+                        is_string($activeTransactionType) ? $activeTransactionType : null,
+                        is_string($activeRegisterKind) ? $activeRegisterKind : null
+                    );
                 @endphp
                 <span class="sidebar-label">Workspace</span>
                 @can('dashboard.view')
@@ -36,6 +37,9 @@
                     <span class="sidebar-icon" aria-hidden="true">D</span><span class="sidebar-text">Dashboard</span>
                 </a>
                 @endcan
+                <a href="{{ route('help.index') }}" class="sidebar-link {{ request()->routeIs('help.*') ? 'active' : '' }}">
+                    <span class="sidebar-icon" aria-hidden="true">?</span><span class="sidebar-text">Help Center</span>
+                </a>
 
                 @php($directorControls = auth()->user()->can('approval_settings.manage') && app(\App\Services\ApprovalSettingsService::class)->mayManage(auth()->user()))
                 @if($directorControls || auth()->user()->canAny(['users.view', 'roles.view', 'settings.view']))
@@ -119,22 +123,35 @@
                     </div>
                 </div>
 
-                <div class="dropdown">
-                    <button class="user-menu" type="button" data-bs-toggle="dropdown" aria-expanded="false">
-                        <span class="user-avatar">{{ strtoupper(substr(auth()->user()->name, 0, 1)) }}</span>
-                        <span class="user-copy"><strong>{{ auth()->user()->name }}</strong><small>{{ auth()->user()->roles->pluck('name')->join(', ') ?: 'Accounting user' }}</small></span>
-                        <span aria-hidden="true">⌄</span>
-                    </button>
-                    <ul class="dropdown-menu dropdown-menu-end">
-                        <li><a class="dropdown-item" href="{{ route('profile.edit') }}">Profile & password</a></li>
-                        <li><hr class="dropdown-divider"></li>
-                        <li>
-                            <form method="POST" action="{{ route('logout') }}">
-                                @csrf
-                                <button class="dropdown-item text-danger" type="submit">Sign out</button>
-                            </form>
-                        </li>
-                    </ul>
+                <div class="topbar-end">
+                    <a
+                        href="{{ route('help.show', $contextualHelp['slug']) }}"
+                        class="help-topbar-btn d-print-none"
+                        title="Guide: {{ $contextualHelp['title'] }}"
+                        aria-label="Help guide for this screen"
+                    >
+                        <span class="help-topbar-icon" aria-hidden="true">?</span>
+                        <span>Help</span>
+                    </a>
+
+                    <div class="dropdown">
+                        <button class="user-menu" type="button" data-bs-toggle="dropdown" aria-expanded="false">
+                            <span class="user-avatar">{{ strtoupper(substr(auth()->user()->name, 0, 1)) }}</span>
+                            <span class="user-copy"><strong>{{ auth()->user()->name }}</strong><small>{{ auth()->user()->roles->pluck('name')->join(', ') ?: 'Accounting user' }}</small></span>
+                            <span aria-hidden="true">⌄</span>
+                        </button>
+                        <ul class="dropdown-menu dropdown-menu-end">
+                            <li><a class="dropdown-item" href="{{ route('help.index') }}">Help Center</a></li>
+                            <li><a class="dropdown-item" href="{{ route('profile.edit') }}">Profile & password</a></li>
+                            <li><hr class="dropdown-divider"></li>
+                            <li>
+                                <form method="POST" action="{{ route('logout') }}">
+                                    @csrf
+                                    <button class="dropdown-item text-danger" type="submit">Sign out</button>
+                                </form>
+                            </li>
+                        </ul>
+                    </div>
                 </div>
             </header>
 
@@ -177,5 +194,7 @@
             </main>
         </div>
     </div>
+
+    @include('layouts.partials.help-assistant', ['contextualHelp' => $contextualHelp])
 </body>
 </html>

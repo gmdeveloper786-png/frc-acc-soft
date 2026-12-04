@@ -1,5 +1,7 @@
 import 'bootstrap';
 import { initializeOpeningBalanceForms } from './opening-balance-form';
+import { initializeHelpAssistant } from './help-assistant';
+import { initializeSidebarGroups } from './sidebar-groups';
 
 const root = document.documentElement;
 const sidebar = document.querySelector('#appSidebar');
@@ -39,6 +41,7 @@ const revealActiveSidebarLink = () => {
 };
 
 if (sidebarNav) {
+    initializeSidebarGroups(sidebarNav);
     const savedScroll = Number.parseFloat(localStorage.getItem(sidebarScrollKey) ?? '');
 
     if (Number.isFinite(savedScroll)) {
@@ -117,6 +120,7 @@ document.querySelectorAll('[data-opening-fiscal-year]').forEach((select) => {
 });
 
 initializeOpeningBalanceForms();
+initializeHelpAssistant();
 
 const journalForm = document.querySelector('[data-journal-form]');
 
