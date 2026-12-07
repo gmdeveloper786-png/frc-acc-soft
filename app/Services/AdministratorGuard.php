@@ -55,6 +55,10 @@ class AdministratorGuard
         $granted = array_values(array_diff($newRoles, $current));
         $revoked = array_values(array_diff($current, $newRoles));
 
+        if (in_array(SystemRole::Administrator->value, $granted, true)) {
+            throw ValidationException::withMessages(['roles' => 'The Administrator role cannot be granted from the user interface; use the server console provisioning command instead.']);
+        }
+
         $protected = $this->protectedRolesNotHeld($actor, [...$granted, ...$revoked]);
         if ($protected !== []) {
             throw ValidationException::withMessages(['roles' => 'Only a user holding the '.implode(', ', $protected).' role can grant or remove it.']);

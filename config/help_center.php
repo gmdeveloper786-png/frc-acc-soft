@@ -129,6 +129,7 @@ return [
             ],
             'rules' => [
                 'Existing 7 client-approved roles FINAL hain; koi eighth role required nahi.',
+                'Administrator aur Director roles UI se assign nahi ho saktin — yeh sirf server console provisioning commands se banti hain.',
                 'Director-only permissions (high-value > PKR 150,000 approvals, PO exceptions, Approval Controls) Administrator ke paas bhi nahi hotin.',
                 'Har sensitive user, role, aur settings change immutable Audit Log mein record hota hai.',
             ],

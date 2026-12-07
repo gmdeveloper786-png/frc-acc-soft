@@ -193,7 +193,55 @@ test('only an administrator can grant, remove or take over the administrator rol
     expect($admin->fresh()->password)->toBe($originalPassword)
         ->and($target->fresh()->hasRole(SystemRole::Administrator->value))->toBeFalse();
 
-    $this->actingAs($admin)->put(route('users.update', $target), userUpdateForm($target, [SystemRole::Administrator->value], []))->assertRedirect()->assertSessionHasNoErrors();
-    expect($target->fresh()->hasRole(SystemRole::Administrator->value))->toBeTrue()
-        ->and($target->fresh()->is_administrator)->toBeTrue();
+    $this->actingAs($admin)->get(route('users.create'))
+        ->assertOk()
+        ->assertDontSee('value="'.SystemRole::Administrator->value.'"', false);
+
+    $this->actingAs($admin)->put(route('users.update', $target), userUpdateForm($target, [SystemRole::Administrator->value], []))->assertSessionHasErrors('roles');
+    expect($target->fresh()->hasRole(SystemRole::Administrator->value))->toBeFalse()
+        ->and($target->fresh()->is_administrator)->toBeFalse();
+});
+
+test('user detail page shows all authorized branch access for administrators with branches.view_all', function () {
+    $admin = milestoneAdmin();
+
+    $this->actingAs($admin)
+        ->get(route('users.show', $admin))
+        ->assertOk()
+        ->assertSee('All authorized')
+        ->assertDontSee('No branch assigned.');
+
+    $unassignedAccountant = User::factory()->create();
+    $unassignedAccountant->assignRole(SystemRole::Accountant->value);
+
+    $this->actingAs($admin)
+        ->get(route('users.show', $unassignedAccountant))
+        ->assertOk()
+        ->assertSee('No branch assigned.');
+});
+
+test('administrator editing own profile sees only name email and password fields and can save changes', function () {
+    $admin = milestoneAdmin();
+
+    $this->actingAs($admin)
+        ->get(route('users.edit', $admin))
+        ->assertOk()
+        ->assertSee('Full Name')
+        ->assertSee('Email')
+        ->assertDontSee('Access assignment')
+        ->assertDontSee('Assigned branches')
+        ->assertDontSee('Active user');
+
+    $this->actingAs($admin)
+        ->put(route('users.update', $admin), [
+            'name' => 'Updated Super Admin',
+            'email' => $admin->email,
+            'roles' => $admin->roles->pluck('name')->all(),
+            'branches' => [],
+            'is_active' => '1',
+        ])
+        ->assertRedirect(route('users.show', $admin))
+        ->assertSessionHasNoErrors();
+
+    expect($admin->fresh()->name)->toBe('Updated Super Admin');
 });
