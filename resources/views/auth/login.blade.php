@@ -24,7 +24,7 @@
             </div>
             <div class="password-field">
                 <input class="form-control @error('password') is-invalid @enderror" id="password" name="password" type="password" autocomplete="current-password" required>
-                <button type="button" data-password-toggle="password" aria-label="Show password">Show</button>
+                @include('partials.password-toggle', ['target' => 'password'])
             </div>
             @error('password')<div class="invalid-feedback d-block">{{ $message }}</div>@enderror
         </div>

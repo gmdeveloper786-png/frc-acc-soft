@@ -21,13 +21,16 @@
             <label class="form-label" for="password">New password</label>
             <div class="password-field">
                 <input class="form-control @error('password') is-invalid @enderror" id="password" name="password" type="password" autocomplete="new-password" required>
-                <button type="button" data-password-toggle="password" aria-label="Show password">Show</button>
+                @include('partials.password-toggle', ['target' => 'password'])
             </div>
             @error('password')<div class="invalid-feedback d-block">{{ $message }}</div>@enderror
         </div>
         <div>
             <label class="form-label" for="password_confirmation">Confirm new password</label>
-            <input class="form-control" id="password_confirmation" name="password_confirmation" type="password" autocomplete="new-password" required>
+            <div class="password-field">
+                <input class="form-control" id="password_confirmation" name="password_confirmation" type="password" autocomplete="new-password" required>
+                @include('partials.password-toggle', ['target' => 'password_confirmation'])
+            </div>
         </div>
         <button class="btn btn-primary btn-lg w-100" type="submit">Reset password</button>
     </form>

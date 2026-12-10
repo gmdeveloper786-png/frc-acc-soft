@@ -3,6 +3,8 @@
 namespace App\Services\Frc;
 
 use App\Models\Branch;
+use App\Models\User;
+use App\Services\ApprovalAuthorityService;
 use App\Services\AuditLogger;
 use Illuminate\Support\Facades\DB;
 use Throwable;
@@ -29,14 +31,16 @@ class BranchSyncService
             $syncedAt = now();
             $created = 0;
             $updated = 0;
+            $createdBranchIds = [];
 
-            DB::transaction(function () use ($rows, $syncedAt, &$created, &$updated): void {
+            DB::transaction(function () use ($rows, $syncedAt, &$created, &$updated, &$createdBranchIds): void {
                 foreach ($rows as $row) {
                     $branch = Branch::query()->firstOrNew(['frc_branch_id' => (int) $row['id']]);
-                    if ($branch->exists) {
-                        $updated++;
-                    } else {
+                    $isNew = ! $branch->exists;
+                    if ($isNew) {
                         $created++;
+                    } else {
+                        $updated++;
                     }
 
                     $branch->fill([
@@ -47,10 +51,28 @@ class BranchSyncService
                         'status' => $this->nullableString($row['status'] ?? null),
                         'last_synced_at' => $syncedAt,
                     ])->save();
+
+                    if ($isNew) {
+                        $createdBranchIds[] = (int) $branch->id;
+                    }
+                }
+
+                if ($createdBranchIds !== []) {
+                    $directors = User::query()
+                        ->where('is_active', true)
+                        ->whereHas('roles', fn ($query) => $query->where('approval_authority', ApprovalAuthorityService::DIRECTOR))
+                        ->get();
+
+                    foreach ($directors as $director) {
+                        $director->branches()->syncWithoutDetaching($createdBranchIds);
+                    }
                 }
             });
 
             $summary = ['received' => count($rows), 'created' => $created, 'updated' => $updated];
+            if ($createdBranchIds !== []) {
+                $summary['director_auto_assigned_branch_ids'] = $createdBranchIds;
+            }
             $this->audit->log('branches.synced', properties: $summary);
 
             return new FrcApiResult(

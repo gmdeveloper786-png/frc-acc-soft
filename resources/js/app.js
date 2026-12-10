@@ -102,8 +102,18 @@ document.querySelectorAll('[data-password-toggle]').forEach((button) => {
 
         const shouldShow = input.type === 'password';
         input.type = shouldShow ? 'text' : 'password';
-        button.textContent = shouldShow ? 'Hide' : 'Show';
+
+        const showIcon = button.querySelector('.password-icon-show');
+        const hideIcon = button.querySelector('.password-icon-hide');
+        if (showIcon && hideIcon) {
+            showIcon.classList.toggle('d-none', shouldShow);
+            hideIcon.classList.toggle('d-none', ! shouldShow);
+        } else {
+            button.textContent = shouldShow ? 'Hide' : 'Show';
+        }
+
         button.setAttribute('aria-label', shouldShow ? 'Hide password' : 'Show password');
+        button.setAttribute('aria-pressed', shouldShow ? 'true' : 'false');
     });
 });
 

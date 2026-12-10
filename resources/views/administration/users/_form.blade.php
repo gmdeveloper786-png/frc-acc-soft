@@ -4,8 +4,8 @@
 <div class="form-grid">
     <div><label class="form-label" for="name">Full Name</label><input class="form-control @error('name') is-invalid @enderror" id="name" name="name" value="{{ old('name', $user->name ?? '') }}" required>@error('name')<div class="invalid-feedback">{{ $message }}</div>@enderror</div>
     <div><label class="form-label" for="email">Email</label><input class="form-control @error('email') is-invalid @enderror" id="email" type="email" name="email" value="{{ old('email', $user->email ?? '') }}" required>@error('email')<div class="invalid-feedback">{{ $message }}</div>@enderror</div>
-    <div><label class="form-label" for="password">Password {{ isset($user) ? '(leave blank to keep current)' : '' }}</label><input class="form-control @error('password') is-invalid @enderror" id="password" type="password" name="password" {{ isset($user) ? '' : 'required' }}>@error('password')<div class="invalid-feedback">{{ $message }}</div>@enderror</div>
-    <div><label class="form-label" for="password_confirmation">Confirm Password</label><input class="form-control" id="password_confirmation" type="password" name="password_confirmation" {{ isset($user) ? '' : 'required' }}></div>
+    <div><label class="form-label" for="password">Password {{ isset($user) ? '(leave blank to keep current)' : '' }}</label><div class="password-field"><input class="form-control @error('password') is-invalid @enderror" id="password" type="password" name="password" {{ isset($user) ? '' : 'required' }}>@include('partials.password-toggle', ['target' => 'password'])</div>@error('password')<div class="invalid-feedback d-block">{{ $message }}</div>@enderror</div>
+    <div><label class="form-label" for="password_confirmation">Confirm Password</label><div class="password-field"><input class="form-control" id="password_confirmation" type="password" name="password_confirmation" {{ isset($user) ? '' : 'required' }}>@include('partials.password-toggle', ['target' => 'password_confirmation'])</div></div>
 </div>
 @if($editingSelf)
     @foreach($user->roles->pluck('name') as $roleName)<input type="hidden" name="roles[]" value="{{ $roleName }}">@endforeach

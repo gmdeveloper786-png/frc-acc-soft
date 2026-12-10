@@ -71,8 +71,11 @@ a:hover { color: var(--frc-teal-dark); }
 .label-row { display: flex; justify-content: space-between; align-items: center; }
 .label-row a { font-size: .8rem; font-weight: 600; }
 .password-field { position: relative; }
-.password-field .form-control { padding-right: 4.2rem; }
-.password-field button { position: absolute; right: .7rem; top: 50%; transform: translateY(-50%); border: 0; color: var(--frc-navy); background: transparent; font-size: .76rem; font-weight: 700; }
+.password-field .form-control { padding-right: 2.75rem; }
+.password-field .form-control.is-invalid { background-position: right 2.45rem center; padding-right: 4.3rem; }
+.password-field button { position: absolute; right: .65rem; top: 50%; transform: translateY(-50%); border: 0; color: #64748b; background: transparent; padding: .25rem; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; cursor: pointer; transition: color .15s ease, background .15s ease; }
+.password-field button:hover { color: #0f766e; background: rgba(15, 118, 110, .08); }
+.password-field button svg.d-none { display: none !important; }
 .auth-help { width: min(100%, 470px); margin: 1.25rem 0 0; text-align: center; font-size: .76rem; }
 .auth-back { display: inline-block; margin-bottom: 1.4rem; font-size: .8rem; font-weight: 600; }
 

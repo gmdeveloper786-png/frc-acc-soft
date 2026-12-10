@@ -37,17 +37,26 @@
                 @method('PUT')
                 <div>
                     <label class="form-label" for="current_password">Current password</label>
-                    <input class="form-control @error('current_password') is-invalid @enderror" id="current_password" name="current_password" type="password" autocomplete="current-password" required>
-                    @error('current_password')<div class="invalid-feedback">{{ $message }}</div>@enderror
+                    <div class="password-field">
+                        <input class="form-control @error('current_password') is-invalid @enderror" id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+                        @include('partials.password-toggle', ['target' => 'current_password'])
+                    </div>
+                    @error('current_password')<div class="invalid-feedback d-block">{{ $message }}</div>@enderror
                 </div>
                 <div>
                     <label class="form-label" for="new_password">New password</label>
-                    <input class="form-control @error('password') is-invalid @enderror" id="new_password" name="password" type="password" autocomplete="new-password" required>
-                    @error('password')<div class="invalid-feedback">{{ $message }}</div>@enderror
+                    <div class="password-field">
+                        <input class="form-control @error('password') is-invalid @enderror" id="new_password" name="password" type="password" autocomplete="new-password" required>
+                        @include('partials.password-toggle', ['target' => 'new_password'])
+                    </div>
+                    @error('password')<div class="invalid-feedback d-block">{{ $message }}</div>@enderror
                 </div>
                 <div>
                     <label class="form-label" for="password_confirmation">Confirm new password</label>
-                    <input class="form-control" id="password_confirmation" name="password_confirmation" type="password" autocomplete="new-password" required>
+                    <div class="password-field">
+                        <input class="form-control" id="password_confirmation" name="password_confirmation" type="password" autocomplete="new-password" required>
+                        @include('partials.password-toggle', ['target' => 'password_confirmation'])
+                    </div>
                 </div>
                 <button class="btn btn-outline-primary align-self-start" type="submit">Update password</button>
             </form>

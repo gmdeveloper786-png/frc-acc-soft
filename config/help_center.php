@@ -183,6 +183,7 @@ return [
             'rules' => [
                 'Branches aur Services ka owner FRC Management Software hai — Accounting software mein yeh read-only mirrors hain.',
                 'School Readiness aik FRC service hai, koi alag company ya school entity nahi.',
+                'Jab FRC se koi nayi branch sync hoti hai to Administrator ke sath active Director ko bhi automatically uska branch access mil jata hai.',
             ],
             'faqs' => [
                 [

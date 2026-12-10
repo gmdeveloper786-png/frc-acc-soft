@@ -5,8 +5,10 @@ use App\Models\AuditLog;
 use App\Models\Branch;
 use App\Models\User;
 use App\Services\ApprovalAuthorityService;
+use App\Services\Frc\BranchSyncService;
 use Database\Seeders\RolePermissionSeeder;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 
 beforeEach(function () {
     $this->seed(RolePermissionSeeder::class);
@@ -141,4 +143,40 @@ test('administrator and the director cannot change director branches through the
 
     expect(directorBranchIds($this->director))->toBe(array_slice($ids, 0, 3))
         ->and(AuditLog::query()->where('event', 'approval_authority.director_branches_changed')->exists())->toBeFalse();
+});
+
+test('all-branches flag assigns every existing branch to director and newly synced branches auto-attach', function () {
+    $ids = $this->branches->pluck('id')->all();
+
+    $this->artisan('app:director-authority', [
+        'action' => 'add-branches',
+        '--email' => $this->director->email,
+        '--all-branches' => true,
+        '--reason' => 'Owner approval for all existing FRC branches',
+        '--database' => DB::connection()->getDatabaseName(),
+    ])
+        ->expectsConfirmation('Add these branches for Director '.$this->director->name.'?', 'yes')
+        ->assertSuccessful();
+
+    expect(directorBranchIds($this->director))->toBe($ids);
+
+    config([
+        'services.frc.enabled' => true,
+        'services.frc.base_url' => 'https://frc.example.test',
+        'services.frc.token' => 'test-token',
+    ]);
+
+    Http::fake([
+        'https://frc.example.test/*' => Http::response([
+            'data' => [
+                ['id' => 999, 'name' => 'Islamabad Branch', 'city' => 'Islamabad', 'status' => 'publish'],
+            ],
+        ]),
+    ]);
+
+    $result = app(BranchSyncService::class)->sync();
+
+    expect($result->successful)->toBeTrue();
+    $newBranch = Branch::query()->where('frc_branch_id', 999)->firstOrFail();
+    expect($this->director->fresh()->branches()->whereKey($newBranch->id)->exists())->toBeTrue();
 });

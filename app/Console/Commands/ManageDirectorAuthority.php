@@ -20,6 +20,7 @@ use Illuminate\Validation\ValidationException;
     {--reason= : Owner approval reference (at least 10 characters)}
     {--database= : Name of the target database; must match the configured connection}
     {--branch=* : Branch id to assign, add or remove (repeat for several)}
+    {--all-branches : Assign all existing branches (valid for grant or add-branches)}
     {--authorized-by= : Email of another active Director who authorized the change, required when one exists}
     {--create : Create the user as a new account holding only the Director role}
     {--name= : Full name of the new user (with --create)}')]
@@ -207,6 +208,23 @@ class ManageDirectorAuthority extends Command
      */
     private function branchesOption(): ?Collection
     {
+        if ((bool) $this->option('all-branches')) {
+            if (! in_array((string) $this->argument('action'), ['grant', 'add-branches'], true)) {
+                $this->error('--all-branches can only be used with "grant" or "add-branches".');
+
+                return null;
+            }
+
+            $all = Branch::query()->orderBy('id')->get();
+            if ($all->isEmpty()) {
+                $this->error('No branches exist yet. Sync FRC branches first.');
+
+                return null;
+            }
+
+            return $all;
+        }
+
         $values = collect((array) $this->option('branch'))->map(fn ($id): string => trim((string) $id))->unique()->values();
         $ids = $values->filter(fn (string $id): bool => ctype_digit($id))->map(fn (string $id): int => (int) $id)->unique()->values();
         $branches = Branch::query()->whereKey($ids)->orderBy('id')->get();
